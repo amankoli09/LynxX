@@ -107,6 +107,11 @@ is covered by the `donation_awards_badge_cross_contract` test.
 
 ---
 
+## Relayer sponsorship
+
+The fee-bump endpoints require an authorized source account and a signed native
+XLM payment. See the [sponsorship policy and deployment limits](docs/security/relay-sponsorship.md).
+
 ## 🧪 Testing
 
 | Suite | Command | Tests |
