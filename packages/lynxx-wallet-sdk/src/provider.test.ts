@@ -8,6 +8,22 @@ const init = vi.fn();
 const loadAccount = vi.fn();
 const fetchBaseFee = vi.fn();
 const submitTransaction = vi.fn();
+const paymentCall = vi.fn();
+const paymentCursor = vi.fn();
+const paymentLimit = vi.fn();
+const paymentOrder = vi.fn();
+const paymentAccount = vi.fn();
+const paymentQuery = {
+  forAccount: paymentAccount,
+  order: paymentOrder,
+  limit: paymentLimit,
+  cursor: paymentCursor,
+  call: paymentCall,
+};
+paymentAccount.mockReturnValue(paymentQuery);
+paymentOrder.mockReturnValue(paymentQuery);
+paymentLimit.mockReturnValue(paymentQuery);
+paymentCursor.mockReturnValue(paymentQuery);
 
 vi.mock("@creit.tech/stellar-wallets-kit", () => ({
   StellarWalletsKit: { init, authModal, signTransaction },
@@ -26,11 +42,12 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
   return {
     ...actual,
     Horizon: {
-      Server: vi.fn().mockImplementation(() => ({
+      Server: vi.fn().mockImplementation(function () { return ({
         loadAccount,
         fetchBaseFee,
         submitTransaction,
-      })),
+        payments: () => paymentQuery,
+      }); }),
     },
   };
 });
@@ -197,6 +214,53 @@ describe("LynxxWalletProvider", () => {
       await expect(provider.getBalance()).rejects.toMatchObject({
         code: "BalanceNotFound",
       });
+    });
+  });
+
+  describe("getPaymentHistory", () => {
+    it("requires a connected wallet and validates pagination", async () => {
+      const provider = new LynxxWalletProvider();
+      await expect(provider.getPaymentHistory()).rejects.toMatchObject({ code: "NotConnected" });
+      authModal.mockResolvedValue({ address: "GABC" });
+      await provider.connect();
+      for (const options of [{ limit: 0 }, { limit: 201 }, { limit: 1.5 }, { cursor: "bad" }]) {
+        await expect(provider.getPaymentHistory(options)).rejects.toMatchObject({ code: "InvalidHistoryOptions" });
+      }
+    });
+
+    it("maps direct payments and advances using the last scanned record", async () => {
+      authModal.mockResolvedValue({ address: "GABC" });
+      const provider = new LynxxWalletProvider();
+      await provider.connect();
+      const base = { type: "payment", id: "1", transaction_hash: "hash", created_at: "date",
+        amount: "1.0000000", asset_type: "native" };
+      paymentCall.mockResolvedValue({ records: [
+        { ...base, from: "GABC", to: "GDEF", paging_token: "30" },
+        { ...base, from: "GDEF", to: "GABC", asset_type: "credit_alphanum4",
+          asset_code: "USD", asset_issuer: "GISS", paging_token: "20" },
+        { type: "path_payment", paging_token: "10" },
+      ] });
+      const page = await provider.getPaymentHistory({ limit: 3, cursor: "40" });
+      expect(paymentAccount).toHaveBeenCalledWith("GABC");
+      expect(paymentOrder).toHaveBeenCalledWith("desc");
+      expect(paymentCursor).toHaveBeenCalledWith("40");
+      expect(page.nextCursor).toBe("10");
+      expect(page.payments.map(p => p.direction)).toEqual(["sent", "received"]);
+      expect(page.payments[0].asset).toEqual({ type: "native", code: "XLM" });
+      expect(page.payments[1].asset).toEqual({ type: "credit_alphanum4", code: "USD", issuer: "GISS" });
+    });
+
+    it("handles self payments, end of history and Horizon failures", async () => {
+      authModal.mockResolvedValue({ address: "GABC" });
+      const provider = new LynxxWalletProvider();
+      await provider.connect();
+      paymentCall.mockResolvedValue({ records: [{ type: "payment", from: "GABC", to: "GABC",
+        asset_type: "native", amount: "2", paging_token: "1" }] });
+      const page = await provider.getPaymentHistory();
+      expect(page.payments[0].direction).toBe("self");
+      expect(page.nextCursor).toBeNull();
+      paymentCall.mockRejectedValue(new Error("offline"));
+      await expect(provider.getPaymentHistory()).rejects.toMatchObject({ code: "WALLET_REQUEST_FAILED" });
     });
   });
 

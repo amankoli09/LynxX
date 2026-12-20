@@ -216,3 +216,23 @@ This SDK is part of the [LynxX](https://github.com/amankoli09/LynxX) open-source
 ## License
 
 MIT © [Aman Koli](https://github.com/amankoli09)
+
+## Paginated payment history
+
+After connecting, fetch direct payments in descending order.
+
+```ts
+const first = await wallet.getPaymentHistory({ limit: 20 });
+for (const payment of first.payments) {
+  console.log(payment.direction, payment.amount, payment.asset.code, payment.transactionHash);
+}
+if (first.nextCursor) {
+  const older = await wallet.getPaymentHistory({ limit: 20, cursor: first.nextCursor });
+}
+```
+
+The limit counts Horizon records scanned, so a page can contain fewer direct
+payments or even none. Continue while `nextCursor` is present. Path payments
+and account creation are excluded. Amounts remain decimal strings. Invalid
+options raise `InvalidHistoryOptions`, and disconnected calls raise
+`NotConnected`. Requests use the configured Stellar network.

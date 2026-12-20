@@ -1,7 +1,7 @@
 import { StellarWalletsKit, Networks } from "@creit.tech/stellar-wallets-kit";
 import { defaultModules } from "@creit.tech/stellar-wallets-kit/modules/utils";
 import { Horizon, TransactionBuilder, Operation, Asset } from "@stellar/stellar-sdk";
-import type { LynxxConfig, LynxxNetwork, SendXLMResult } from "./types";
+import type { LynxxConfig, LynxxNetwork, SendXLMResult, PaymentHistoryOptions, PaymentHistoryPage } from "./types";
 import { LynxxWalletError, mapWalletError } from "./errors";
 
 const NETWORK_PASSPHRASES: Record<LynxxNetwork, Networks> = {
@@ -205,6 +205,57 @@ export class LynxxWalletProvider {
       };
     } catch (error) {
       throw mapWalletError(error, "Failed to send XLM.");
+    }
+  }
+
+  /**
+   * Fetch one page of direct payment operations for the connected account.
+   * Path payments and account creation are excluded. Pagination follows
+   * Horizon's scanned records, including records excluded from the result.
+   */
+  async getPaymentHistory(options: PaymentHistoryOptions = {}): Promise<PaymentHistoryPage> {
+    const address = this.address;
+    if (!address) {
+      throw new LynxxWalletError(
+        "No wallet connected. Call connect() before getPaymentHistory().",
+        "NotConnected",
+      );
+    }
+    const limit = options.limit ?? 20;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200 ||
+        (options.cursor !== undefined && (typeof options.cursor !== "string" || !/^\d+$/.test(options.cursor)))) {
+      throw new LynxxWalletError("Invalid payment history limit or cursor.", "InvalidHistoryOptions");
+    }
+
+    try {
+      let query = this.getHorizonServer().payments().forAccount(address).order("desc").limit(limit);
+      if (options.cursor !== undefined) query = query.cursor(options.cursor);
+      const { records } = await query.call();
+      const payments: PaymentHistoryPage["payments"] = [];
+      for (const record of records) {
+        if (record.type !== "payment") continue;
+        payments.push({
+          id: record.id,
+          transactionHash: record.transaction_hash,
+          createdAt: record.created_at,
+          from: record.from,
+          to: record.to,
+          amount: record.amount,
+          asset: {
+            type: record.asset_type,
+            code: record.asset_type === "native" ? "XLM" : record.asset_code ?? "",
+            ...(record.asset_issuer ? { issuer: record.asset_issuer } : {}),
+          },
+          direction: record.from === address && record.to === address
+            ? "self" : record.from === address ? "sent" : "received",
+        });
+      }
+      return {
+        payments,
+        nextCursor: records.length === limit ? records[records.length - 1].paging_token : null,
+      };
+    } catch (error) {
+      throw mapWalletError(error, "Failed to fetch payment history.");
     }
   }
 

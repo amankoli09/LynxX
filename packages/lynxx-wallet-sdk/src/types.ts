@@ -72,3 +72,28 @@ export interface WalletClient {
     error?: unknown;
   }>;
 }
+
+/** Options for a descending Horizon payment-history page. */
+export interface PaymentHistoryOptions {
+  /** Number of Horizon records to scan, from 1 to 200. Defaults to 20. */
+  limit?: number;
+  /** Cursor returned by the previous page. */
+  cursor?: string;
+}
+
+export interface PaymentHistoryEntry {
+  id: string;
+  transactionHash: string;
+  createdAt: string;
+  from: string;
+  to: string;
+  amount: string;
+  asset: { type: string; code: string; issuer?: string };
+  direction: "sent" | "received" | "self";
+}
+
+export interface PaymentHistoryPage {
+  payments: PaymentHistoryEntry[];
+  /** Null when the scanned page was shorter than the requested limit. */
+  nextCursor: string | null;
+}
