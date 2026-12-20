@@ -20,9 +20,17 @@ transaction validity to five minutes and caps the fee at 10,000 stroops per
 operation. The fee bump includes an additional fee operation. Both endpoints
 use the standard Horizon endpoint for the selected network.
 
+- `RELAYER_BUDGET_STROOPS_PER_MINUTE` caps the process-local reserved fee
+  total per fixed 60-second window. The default is 100,000 stroops. Invalid
+  values disable sponsorship. Reservations are retained on submission failure
+  because the network may already have accepted the transaction.
+
 ## Operational limits
 
-A per-instance limit allows ten submissions per source per minute.
+A per-instance limit allows ten submissions per source per minute. The global
+process-local budget reserves the maximum fee before signing. It resets on
+process restart and is independent on each instance. Fixed windows can allow
+bursts at boundaries.
 An authorized source can still request repeated payments across instances. Deploy a shared
 per-source budget, distributed rate limits, monitoring and key rotation before enabling
 sponsorship for a production population. This policy does not establish

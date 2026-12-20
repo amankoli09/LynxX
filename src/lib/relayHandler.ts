@@ -4,6 +4,7 @@ import {
   Networks,
   TransactionBuilder,
 } from '@stellar/stellar-sdk';
+import { parseSponsorshipLimit, SponsorshipBudget } from './sponsorshipBudget';
 import {
   MAX_RELAY_FEE_PER_OPERATION,
   MAX_RELAY_XDR_LENGTH,
@@ -43,6 +44,8 @@ async function readRelayBody(request: Request): Promise<unknown> {
   return JSON.parse(new TextDecoder().decode(bytes));
 }
 
+const sponsorshipBudget = new SponsorshipBudget();
+
 // Per-instance protection. Production deployments also need shared budgets.
 const sponsorshipWindows = new Map<string, { count: number; until: number }>();
 function reserveSponsorship(source: string): boolean {
@@ -73,6 +76,8 @@ export async function handleRelay(request: Request, field: 'xdr' | 'innerTxXdr')
   if (process.env.NETWORK_PASSPHRASE && process.env.NETWORK_PASSPHRASE !== passphrase) {
     return json({ error: 'Relayer network configuration mismatch' }, 503);
   }
+  const budgetLimit = parseSponsorshipLimit(process.env.RELAYER_BUDGET_STROOPS_PER_MINUTE);
+  if (budgetLimit === null) return json({ error: 'Invalid sponsorship budget configuration' }, 503);
   const secret = process.env.RELAYER_SECRET_KEY;
   const allowedSources = (process.env.RELAYER_ALLOWED_SOURCES || '')
     .split(',').map((value) => value.trim()).filter(Boolean);
@@ -114,8 +119,14 @@ export async function handleRelay(request: Request, field: 'xdr' | 'innerTxXdr')
     if (!Number.isSafeInteger(baseFee) || baseFee <= 0 || baseFee > MAX_RELAY_FEE_PER_OPERATION) {
       return json({ error: 'Network fee exceeds sponsorship limits' }, 503);
     }
+    const feePerOperation = Math.max(baseFee, Number(transaction.fee));
+    // A fee bump charges for the inner operations plus the fee-bump operation.
+    const maximumFee = BigInt(feePerOperation) * BigInt(transaction.operations.length + 1);
+    if (!sponsorshipBudget.reserve(maximumFee, budgetLimit)) {
+      return json({ error: 'Sponsorship budget exhausted' }, 429);
+    }
     const feeBump = TransactionBuilder.buildFeeBumpTransaction(
-      feeSource, String(Math.max(baseFee, Number(transaction.fee))), transaction, passphrase,
+      feeSource, String(feePerOperation), transaction, passphrase,
     );
     feeBump.sign(feeSource);
     const result = await server.submitTransaction(feeBump);

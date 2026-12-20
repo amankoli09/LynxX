@@ -46,6 +46,7 @@ describe('relay HTTP boundary', () => {
     const submitted = submit.mock.calls[0][0];
     expect(submitted.feeSource).toBe(sponsor.publicKey());
     expect(submitted.signatures).toHaveLength(1);
+    expect(submitted.fee).toBe('200');
   });
 
   it('fails closed on missing configuration and invalid envelopes', async () => {
@@ -54,6 +55,22 @@ describe('relay HTTP boundary', () => {
     expect((await handleRelay(request({ xdr: 'invalid' }), 'xdr')).status).toBe(503);
     fixture();
     expect((await handleRelay(request({ xdr: 'invalid' }), 'xdr')).status).toBe(400);
+  });
+
+  it('refuses to submit when the fee exceeds the configured budget', async () => {
+    const { xdr } = fixture();
+    vi.stubEnv('RELAYER_BUDGET_STROOPS_PER_MINUTE', '199');
+    vi.spyOn(Horizon.Server.prototype, 'fetchBaseFee').mockResolvedValue(100);
+    const submit = vi.spyOn(Horizon.Server.prototype, 'submitTransaction');
+    const response = await handleRelay(request({ xdr }), 'xdr');
+    expect(response.status).toBe(429);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('fails closed for an invalid budget configuration', async () => {
+    const { xdr } = fixture();
+    vi.stubEnv('RELAYER_BUDGET_STROOPS_PER_MINUTE', 'invalid');
+    expect((await handleRelay(request({ xdr }), 'xdr')).status).toBe(503);
   });
 
   it('does not expose provider errors', async () => {
