@@ -1,108 +1,47 @@
+// @vitest-environment node
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { Account } from "@stellar/stellar-sdk";
-import { 
-  DEFAULT_ESCROW_CONTRACT_ID, 
-  SOROBAN_RPC_URL, 
-  HORIZON_URL,
-  submitEscrowDeposit,
-  submitEscrowRelease,
-  servers
-} from "../lib/escrowContract";
+import { Account, Keypair, nativeToScVal } from "@stellar/stellar-sdk";
+import { submitEscrowDeposit, submitEscrowRelease, servers } from "../lib/escrowContract";
 import { kit } from "../components/Wallet";
 
-const TEST_PUBLIC_KEY = "GDDYMQKZNWBIMY67MCNRPBBZQAHSQABQTK42UXY7RRKHUGINXFMREFJI";
-
-// Mock Wallet module
 vi.mock("../components/Wallet", () => ({
-  kit: {
-    signTransaction: vi.fn(),
-  },
-  connectWallet: vi.fn().mockImplementation(async () => TEST_PUBLIC_KEY),
+  kit: { signTransaction: vi.fn() }, connectWallet: vi.fn(),
 }));
-
-describe("escrowContract Service", () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-    kit.signTransaction.mockImplementation(async (xdr) => ({ signedTxXdr: xdr }));
+const sender = Keypair.random().publicKey();
+const recipient = Keypair.random().publicKey();
+const contractId = "CCIYIE3WDF5EEC4DL25JR2O4SAV2G3USARIBMCLWPIFQVUOIVDEN5FWI";
+function setup(status = "SUCCESS") {
+  const rpc = {
+    prepareTransaction: vi.fn(async tx => tx),
+    sendTransaction: vi.fn(async () => ({ status: "PENDING", hash: "hash" })),
+    getTransaction: vi.fn(async () => ({ status, returnValue: nativeToScVal(7n, { type: "u64" }) })),
+  };
+  vi.spyOn(servers, "getHorizonServer").mockReturnValue({
+    loadAccount: vi.fn(async () => new Account(sender, "1")),
   });
-
-  it("exports correct default contract ID and URLs", () => {
-    expect(DEFAULT_ESCROW_CONTRACT_ID).toBe("CCIYIE3WDF5EEC4DL25JR2O4SAV2G3USARIBMCLWPIFQVUOIVDEN5FWI");
-    expect(SOROBAN_RPC_URL).toBe("https://soroban-testnet.stellar.org");
-    expect(HORIZON_URL).toBe("https://horizon-testnet.stellar.org");
+  vi.spyOn(servers, "getRpcServer").mockReturnValue(rpc);
+  return rpc;
+}
+beforeEach(() => {
+  vi.restoreAllMocks();
+  kit.signTransaction.mockImplementation(async xdr => ({ signedTxXdr: xdr }));
+});
+describe("escrow client", () => {
+  it("creates and deposits in one invocation and uses the confirmed id", async () => {
+    const rpc = setup();
+    const result = await submitEscrowDeposit({ senderAddress: sender, recipient, contractId, amount: "25", token: "XLM" });
+    expect(result).toMatchObject({ success: true, escrowId: "7", txHash: "hash" });
+    const tx = rpc.prepareTransaction.mock.calls[0][0];
+    expect(tx.operations).toHaveLength(1);
+    expect(kit.signTransaction).toHaveBeenCalledTimes(1);
   });
-
-  it("throws error when deposit is invoked with unfunded account after failed friendbot auto-fund", async () => {
-    const mockHorizon = {
-      loadAccount: vi.fn().mockRejectedValue(new Error("Account not found")),
-    };
-    vi.spyOn(servers, "getHorizonServer").mockReturnValue(mockHorizon);
-    global.fetch = vi.fn().mockRejectedValue(new Error("Friendbot unavailable"));
-
-    await expect(
-      submitEscrowDeposit({
-        senderAddress: TEST_PUBLIC_KEY,
-        amount: 10,
-      })
-    ).rejects.toThrow(/is unfunded on Testnet/);
+  it("propagates on-chain failure", async () => {
+    setup("FAILED");
+    await expect(submitEscrowRelease({ escrowId: "7", recipientAddress: sender, contractId }))
+      .rejects.toThrow("rejected on-chain");
   });
-
-  it("submits deposit transaction successfully when account is funded", async () => {
-    const mockHorizon = {
-      loadAccount: vi.fn().mockResolvedValue(new Account(TEST_PUBLIC_KEY, "100")),
-      submitTransaction: vi.fn().mockResolvedValue({ hash: "0x_mock_horizon_hash" }),
-    };
-    const mockRpc = {
-      simulateTransaction: vi.fn().mockResolvedValue({ error: "none" }),
-      sendTransaction: vi.fn().mockResolvedValue({ status: "SUCCESS", hash: "0x_mock_soroban_tx_hash" }),
-      getTransaction: vi.fn().mockResolvedValue({ status: "SUCCESS" }),
-    };
-
-    vi.spyOn(servers, "getHorizonServer").mockReturnValue(mockHorizon);
-    vi.spyOn(servers, "getRpcServer").mockReturnValue(mockRpc);
-
-    const states = [];
-    const res = await submitEscrowDeposit({
-      senderAddress: TEST_PUBLIC_KEY,
-      amount: 25,
-      token: "USDC",
-      onStateChange: (st) => states.push(st.step),
-    });
-
-    expect(res.success).toBe(true);
-    expect(res.contractId).toBe(DEFAULT_ESCROW_CONTRACT_ID);
-    expect(states).toContain("simulating");
-    expect(states).toContain("signing");
-    expect(states).toContain("submitting");
-    expect(states).toContain("success");
-  });
-
-  it("submits release transaction successfully", async () => {
-    const mockHorizon = {
-      loadAccount: vi.fn().mockResolvedValue(new Account(TEST_PUBLIC_KEY, "100")),
-      submitTransaction: vi.fn().mockResolvedValue({ hash: "0x_mock_horizon_hash" }),
-    };
-    const mockRpc = {
-      simulateTransaction: vi.fn().mockResolvedValue({ error: "none" }),
-      sendTransaction: vi.fn().mockResolvedValue({ status: "SUCCESS", hash: "0x_mock_soroban_tx_hash" }),
-      getTransaction: vi.fn().mockResolvedValue({ status: "SUCCESS" }),
-    };
-
-    vi.spyOn(servers, "getHorizonServer").mockReturnValue(mockHorizon);
-    vi.spyOn(servers, "getRpcServer").mockReturnValue(mockRpc);
-
-    const states = [];
-    const res = await submitEscrowRelease({
-      recipientAddress: TEST_PUBLIC_KEY,
-      contractId: DEFAULT_ESCROW_CONTRACT_ID,
-      onStateChange: (st) => states.push(st.step),
-    });
-
-    expect(res.success).toBe(true);
-    expect(res.recipientAddress).toBe(TEST_PUBLIC_KEY);
-    expect(states).toContain("simulating");
-    expect(states).toContain("signing");
-    expect(states).toContain("submitting");
-    expect(states).toContain("success");
+  it("requires an escrow id and recipient", async () => {
+    await expect(submitEscrowRelease({ recipientAddress: sender, contractId })).rejects.toThrow("escrow id");
+    await expect(submitEscrowDeposit({ senderAddress: sender, contractId, amount: 1 })).rejects.toThrow("recipient");
   });
 });

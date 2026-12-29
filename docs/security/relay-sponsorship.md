@@ -42,3 +42,7 @@ separate policy before enabling those transaction types.
 Run `pnpm test` for the relay policy tests and `pnpm lint` for TypeScript
 validation. Use public testnet accounts and synthetic signed transactions for
 integration testing.
+
+The Stellar SDK's `buildFeeBumpTransaction` accepts a per-operation fee rate.
+The SDK multiplies it by the number of operations including the fee bump.
+The sponsorship reservation uses the resulting maximum total.

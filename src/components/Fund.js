@@ -1,7 +1,5 @@
 // ════════════════════════════════════════════════════════════════
 //  StellarFund — Soroban crowdfunding contract client
-//  Reads campaign state, submits donations, and streams contract
-//  events from the deployed `fund` contract on Stellar Testnet.
 // ════════════════════════════════════════════════════════════════
 import {
     rpc,
@@ -18,16 +16,21 @@ import { fetchBalance, kit } from "./Wallet";
 import { toStroops, fromStroops, tierName } from "../lib/stellar";
 
 // ── Deployment constants (Testnet) ──
-export const CONTRACT_ID = "CCIYIE3WDF5EEC4DL25JR2O4SAV2G3USARIBMCLWPIFQVUOIVDEN5FWI";
-// Companion DonorBadge contract (inter-contract communication). Set this after
-// deploying the badge contract and calling `fund.set_badge(<BADGE_ID>)`.
-export const BADGE_ID = "";
+export const CONTRACT_ID =
+    process.env.NEXT_PUBLIC_FUND_CONTRACT_ID ||
+    "CCIYIE3WDF5EEC4DL25JR2O4SAV2G3USARIBMCLWPIFQVUOIVDEN5FWI";
+
+// Companion DonorBadge contract. Set NEXT_PUBLIC_BADGE_ID after deploying the
+// badge contract and calling fund.set_badge(<BADGE_ID>). When empty, tiers
+// read as "None" — the on-chain award still happens.
+export const BADGE_ID = process.env.NEXT_PUBLIC_BADGE_ID || "";
+
 const RPC_URL = "https://soroban-testnet.stellar.org";
+
 // A funded account is needed as the *source* for read-only simulations.
 const READ_SOURCE = "GBH2MIGQ3TA7WWADXM6UIBJ7I73NRS7BVUX324JFC4VTFZXIPWPZLYSO";
 
 const server = new rpc.Server(RPC_URL);
-
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* A typed error so the UI can branch on `code` and show friendly copy. */
@@ -38,14 +41,53 @@ export class FundError extends Error {
     }
 }
 
-/* Map a failed simulation / contract error to a friendly FundError. */
+/**
+ * Contract error codes → friendly copy. Must match `enum Error` in
+ * contract/contracts/fund/src/lib.rs.
+ */
+const CONTRACT_ERRORS = {
+    1: ["ZeroAmount", "Enter a donation amount greater than zero."],
+    2: ["CampaignClosed", "This campaign has reached its goal and is now closed."],
+    3: ["NothingRaised", "There is nothing to withdraw yet."],
+    4: ["CampaignExpired", "This campaign has passed its deadline."],
+    5: ["CampaignNotExpired", "Refunds are only available after the campaign deadline."],
+    6: ["NoContribution", "This address has no contribution to refund."],
+    7: ["MilestoneNotReached", "No new milestone has been reached yet."],
+    9: ["GoalNotReached", "Withdrawals require the campaign goal to be reached."],
+    8: ["InsufficientContractBalance", "The contract doesn't hold enough XLM to complete this withdrawal."],
+};
+
+/**
+ * Map a failed simulation / contract error to a friendly FundError.
+ * Extracts the numeric code with a regex — the old substring check treated
+ * `#10` as `#1` and reported every error as "amount must be > 0".
+ */
 function mapContractError(e) {
     const msg = String(e?.message || e || "");
-    if (msg.includes("#2")) return new FundError("CampaignClosed", "This campaign has reached its goal and is now closed.");
-    if (msg.includes("#1")) return new FundError("ZeroAmount", "Enter a donation amount greater than zero.");
-    if (/balance|insufficient|trustline|#10|#13/i.test(msg))
-        return new FundError("InsufficientBalance", "Your wallet doesn't have enough XLM for this donation.");
-    return new FundError("SimFailed", "Could not simulate the transaction. The campaign may be closed or your balance too low.");
+    const match = msg.match(/#(\d+)/);
+    if (match) {
+        const code = Number(match[1]);
+        const hit = CONTRACT_ERRORS[code];
+        if (hit) return new FundError(hit[0], hit[1]);
+        // Stellar Asset Contract errors in the 9–13 range are balance/trustline
+        // failures (insufficient funds, missing trustline, etc.).
+        if (code >= 9 && code <= 13) {
+            return new FundError(
+                "InsufficientBalance",
+                "Your wallet doesn't have enough XLM for this transaction."
+            );
+        }
+    }
+    if (/insufficient|balance|trustline|underfunded/i.test(msg)) {
+        return new FundError(
+            "InsufficientBalance",
+            "Your wallet doesn't have enough XLM for this transaction."
+        );
+    }
+    return new FundError(
+        "SimFailed",
+        "Could not simulate the transaction. The campaign may be closed or your balance too low."
+    );
 }
 
 // ── Read a view method via simulation (no fee, no signature) ──
@@ -69,11 +111,13 @@ async function readMethod(method, args = [], contractId = CONTRACT_ID) {
 
 /* Fetch the whole campaign snapshot. */
 export async function getCampaign() {
-    const [goal, raised, donors, closed] = await Promise.all([
+    const [goal, raised, donors, closed, deadline, withdrawn] = await Promise.all([
         readMethod("goal"),
         readMethod("raised"),
         readMethod("donors"),
         readMethod("is_closed"),
+        readMethod("deadline"),
+        readMethod("amount_withdrawn").catch(() => 0),
     ]);
     const goalXlm = fromStroops(goal);
     const raisedXlm = fromStroops(raised);
@@ -82,14 +126,23 @@ export async function getCampaign() {
         raisedXlm,
         donors: Number(donors),
         closed: Boolean(closed),
+        deadline: Number(deadline),
+        withdrawnXlm: fromStroops(withdrawn),
         progress: goalXlm > 0 ? Math.min((raisedXlm / goalXlm) * 100, 100) : 0,
     };
 }
 
-/* Read a donor's loyalty tier from the companion DonorBadge contract.
-   Demonstrates inter-contract communication end-to-end: the fund contract
-   writes the badge on donation; the UI reads it back here. Returns a friendly
-   tier name ("None" | "Bronze" | "Silver" | "Gold"). */
+/* Milestone thresholds, in XLM. */
+export async function getMilestones() {
+    try {
+        const raw = await readMethod("milestones");
+        return (raw || []).map((m) => fromStroops(m));
+    } catch {
+        return [];
+    }
+}
+
+/* Read a donor's loyalty tier from the companion DonorBadge contract. */
 export async function getBadgeTier(pk) {
     if (!BADGE_ID) return tierName(0);
     try {
@@ -114,7 +167,6 @@ export async function getMyContribution(pk) {
 export async function getRecentDonations(limit = 6) {
     try {
         const latest = await server.getLatestLedger();
-        // The public RPC only retains recent events; stay inside the window.
         const startLedger = Math.max(latest.sequence - 8000, 1);
         const res = await server.getEvents({
             startLedger,
@@ -139,49 +191,19 @@ export async function getRecentDonations(limit = 6) {
     }
 }
 
-/* Donate `xlmAmount` XLM to the campaign. Returns the tx hash on success. */
-export async function donate(donorPk, xlmAmount) {
-    // ── Error type 1: invalid amount ──
-    const amount = parseFloat(xlmAmount);
-    if (!amount || amount <= 0) {
-        throw new FundError("ZeroAmount", "Enter a donation amount greater than zero.");
-    }
-
-    // ── Error type 2: wallet not available ──
-    // ── Error type 2: wallet not available ──
-    if (!donorPk) {
-        throw new FundError("WalletNotFound", "Wallet not connected.");
-    }
-
-    // ── Error type 3: insufficient balance (checked before signing) ──
-    const balance = parseFloat(await fetchBalance(donorPk));
-    if (amount > balance - 0.5) {
-        // keep ~0.5 XLM headroom for fees + reserves
-        throw new FundError(
-            "InsufficientBalance",
-            `Insufficient balance. You have ${balance.toFixed(2)} XLM; leave some for network fees.`
-        );
-    }
-
-    const stroops = toStroops(amount);
+/** Sign + submit a contract call and wait for confirmation. */
+async function invokeContract({ sourcePk, method, args, signMessage }) {
     const contract = new Contract(CONTRACT_ID);
-    const account = await server.getAccount(donorPk);
+    const account = await server.getAccount(sourcePk);
 
     const tx = new TransactionBuilder(account, {
         fee: BASE_FEE,
         networkPassphrase: Networks.TESTNET,
     })
-        .addOperation(
-            contract.call(
-                "donate",
-                new Address(donorPk).toScVal(),
-                nativeToScVal(stroops, { type: "i128" })
-            )
-        )
+        .addOperation(contract.call(method, ...args))
         .setTimeout(60)
         .build();
 
-    // Simulate + assemble (footprint, auth, resource fees). Surfaces contract errors early.
     let prepared;
     try {
         prepared = await server.prepareTransaction(tx);
@@ -189,20 +211,18 @@ export async function donate(donorPk, xlmAmount) {
         throw mapContractError(e);
     }
 
-    // Sign with Wallet Kit.
     let signedTxXdr;
     try {
         const result = await kit.signTransaction(prepared.toXDR(), {
             networkPassphrase: Networks.TESTNET,
-            address: donorPk
+            address: sourcePk,
         });
         if (!result.signedTxXdr) throw new Error("Rejected");
         signedTxXdr = result.signedTxXdr;
-    } catch (error) {
+    } catch {
         throw new FundError("Rejected", "You rejected the transaction in the wallet.");
     }
 
-    // Submit and poll for confirmation.
     const signed = TransactionBuilder.fromXDR(signedTxXdr, Networks.TESTNET);
     const sent = await server.sendTransaction(signed);
     if (sent.status === "ERROR") {
@@ -221,6 +241,66 @@ export async function donate(donorPk, xlmAmount) {
         throw new FundError("Failed", "Transaction failed to confirm on the network.");
     }
     return sent.hash;
+}
+
+/* Donate `xlmAmount` XLM to the campaign. Returns the tx hash on success. */
+export async function donate(donorPk, xlmAmount) {
+    const amount = parseFloat(xlmAmount);
+    if (!amount || amount <= 0) {
+        throw new FundError("ZeroAmount", "Enter a donation amount greater than zero.");
+    }
+    if (!donorPk) {
+        throw new FundError("WalletNotFound", "Wallet not connected.");
+    }
+
+    const balance = parseFloat(await fetchBalance(donorPk));
+    if (amount > balance - 0.5) {
+        throw new FundError(
+            "InsufficientBalance",
+            `Insufficient balance. You have ${balance.toFixed(2)} XLM; leave some for network fees.`
+        );
+    }
+
+    const stroops = toStroops(amount);
+    return invokeContract({
+        sourcePk: donorPk,
+        method: "donate",
+        args: [new Address(donorPk).toScVal(), nativeToScVal(stroops, { type: "i128" })],
+        signMessage: "Sign the donation in your wallet",
+    });
+}
+
+/* Owner: withdraw the amount unlocked by the highest milestone reached. */
+export async function withdrawMilestone(ownerPk) {
+    if (!ownerPk) throw new FundError("WalletNotFound", "Wallet not connected.");
+    return invokeContract({
+        sourcePk: ownerPk,
+        method: "withdraw_milestone",
+        args: [],
+        signMessage: "Sign the milestone withdrawal",
+    });
+}
+
+/* Owner: withdraw the entire remaining contract balance. */
+export async function withdraw(ownerPk) {
+    if (!ownerPk) throw new FundError("WalletNotFound", "Wallet not connected.");
+    return invokeContract({
+        sourcePk: ownerPk,
+        method: "withdraw",
+        args: [],
+        signMessage: "Sign the withdrawal",
+    });
+}
+
+/* Donor: reclaim a contribution after a failed campaign's deadline. */
+export async function refund(donorPk) {
+    if (!donorPk) throw new FundError("WalletNotFound", "Wallet not connected.");
+    return invokeContract({
+        sourcePk: donorPk,
+        method: "refund",
+        args: [new Address(donorPk).toScVal()],
+        signMessage: "Sign the refund",
+    });
 }
 
 export { fromStroops };

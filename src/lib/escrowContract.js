@@ -1,184 +1,267 @@
-import { 
-  Horizon, 
-  rpc, 
-  Contract, 
-  TransactionBuilder, 
-  Networks 
+// ════════════════════════════════════════════════════════════════
+//  LynxX Escrow — Soroban client for contracts/escrow
+//
+//  One deployed contract holds many escrows. Each escrow is created
+//  with `create_escrow(...)` (returns a u64 id) and funded with
+//  `deposit(id)`. Create + deposit are submitted as a single
+//  transaction so the user signs once and the two ops are atomic.
+// ════════════════════════════════════════════════════════════════
+import {
+  rpc,
+  Contract,
+  TransactionBuilder,
+  Networks,
+  BASE_FEE,
+  Account,
+  Address,
+  StrKey,
+  nativeToScVal,
+  scValToNative,
 } from "@stellar/stellar-sdk";
 import { kit, connectWallet } from "../components/Wallet";
+import { toStroops, fromStroops } from "./stellar";
 
-export const DEFAULT_ESCROW_CONTRACT_ID = "CCIYIE3WDF5EEC4DL25JR2O4SAV2G3USARIBMCLWPIFQVUOIVDEN5FWI";
 export const SOROBAN_RPC_URL = "https://soroban-testnet.stellar.org";
 export const HORIZON_URL = "https://horizon-testnet.stellar.org";
+
+/** Native XLM Stellar Asset Contract on Testnet. */
+export const NATIVE_XLM_SAC =
+  "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+
+/**
+ * Escrow contract id. Set NEXT_PUBLIC_ESCROW_CONTRACT_ID after deploying
+ * `contracts/escrow`. There is intentionally no hardcoded fallback — the old
+ * value pointed at the fund contract and silently produced failing txs.
+ */
+export const DEFAULT_ESCROW_CONTRACT_ID =
+  process.env.NEXT_PUBLIC_ESCROW_CONTRACT_ID || "";
 
 export const servers = {
   getRpcServer: () => new rpc.Server(SOROBAN_RPC_URL),
   getHorizonServer: () => new Horizon.Server(HORIZON_URL),
 };
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function requireContractId(contractId) {
+  const id = contractId || DEFAULT_ESCROW_CONTRACT_ID;
+  if (!id) {
+    throw new Error(
+      "Escrow contract is not configured. Set NEXT_PUBLIC_ESCROW_CONTRACT_ID."
+    );
+  }
+  return id;
+}
+
+/** Map a user-facing token label to an on-chain asset contract address. */
+function resolveTokenAddress(token) {
+  if (!token) return NATIVE_XLM_SAC;
+  const configured = {
+    USDC: process.env.NEXT_PUBLIC_USDC_SAC_ID,
+    EURC: process.env.NEXT_PUBLIC_EURC_SAC_ID,
+  }[String(token).toUpperCase()];
+  if (configured && StrKey.isValidContract(configured)) return configured;
+  if (typeof token === "string" && StrKey.isValidContract(token)) return token;
+  const upper = String(token).toUpperCase();
+  if (upper === "XLM" || upper === "NATIVE") return NATIVE_XLM_SAC;
+  throw new Error(
+    `Unsupported escrow asset "${token}". Configure its token contract ID or use XLM.`
+  );
+}
+
 /**
- * Request Testnet XLM funds from Stellar Friendbot for an account
+ * Request Testnet XLM funds from Stellar Friendbot for an account.
  */
 export async function fundWithFriendbot(address) {
+  const url = `https://friendbot.stellar.org/?addr=${encodeURIComponent(address)}`;
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Friendbot failed with status ${res.status}`);
+  }
+  return res.json();
+}
+
+/** Load a funded account, auto-funding via Friendbot on Testnet if needed. */
+async function loadAccountWithFunding(address, onStateChange) {
+  const horizon = servers.getHorizonServer();
   try {
-    const url = `https://friendbot.stellar.org/?addr=${encodeURIComponent(address)}`;
-    const res = await fetch(url);
-    if (!res.ok) {
-      throw new Error(`Friendbot failed with status ${res.status}`);
+    return await horizon.loadAccount(address);
+  } catch {
+    onStateChange({
+      step: "funding",
+      message: "Account unfunded. Funding via Stellar Friendbot...",
+    });
+    try {
+      await fundWithFriendbot(address);
+      await sleep(1500);
+      return await horizon.loadAccount(address);
+    } catch {
+      throw new Error(
+        `Account ${address.slice(0, 6)}...${address.slice(-4)} is unfunded on Testnet. Click 'Fund with Friendbot' to request testnet XLM.`
+      );
     }
-    return await res.json();
-  } catch (err) {
-    console.error("Friendbot funding error:", err);
-    throw new Error(`Friendbot auto-fund failed for ${address.slice(0, 6)}...${address.slice(-4)}. Please visit https://faucet.stellar.org.`);
   }
 }
 
 /**
- * Submit an escrow deposit transaction to Soroban RPC
+ * Poll a submitted transaction until it is confirmed. Throws on FAILED or
+ * timeout — the previous version swallowed the FAILED branch inside its own
+ * try/catch and reported success for reverted transactions.
+ */
+async function waitForConfirmation(rpcServer, hash, { attempts = 30, intervalMs = 1000 } = {}) {
+  for (let i = 0; i < attempts; i++) {
+    let res;
+    try {
+      res = await rpcServer.getTransaction(hash);
+    } catch {
+      await sleep(intervalMs);
+      continue;
+    }
+    if (res.status === rpc.Api.GetTransactionStatus.SUCCESS) return res;
+    if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
+      throw new Error(
+        "The transaction was rejected on-chain. Check the escrow terms and your balance."
+      );
+    }
+    await sleep(intervalMs);
+  }
+  throw new Error(
+    `Timed out waiting for confirmation of ${hash.slice(0, 10)}…`
+  );
+}
+
+/** Build, simulate, sign and submit a transaction with the given operations. */
+async function submitOperations({
+  rpcServer,
+  sourceAddress,
+  operations,
+  onStateChange,
+  signMessage = "Please approve the transaction in your wallet...",
+}) {
+  const account = await loadAccountWithFunding(sourceAddress, onStateChange);
+
+  let builder = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: Networks.TESTNET,
+  });
+  for (const op of operations) builder = builder.addOperation(op);
+  const tx = builder.setTimeout(60).build();
+
+  onStateChange({ step: "simulating", message: "Simulating transaction..." });
+  let prepared;
+  try {
+    prepared = await rpcServer.prepareTransaction(tx);
+  } catch (e) {
+    throw new Error(
+      `Simulation failed: ${e?.message || "the contract rejected this call."}`
+    );
+  }
+
+  onStateChange({ step: "signing", message: signMessage });
+  const { signedTxXdr } = await kit.signTransaction(prepared.toXDR(), {
+    networkPassphrase: Networks.TESTNET,
+    address: sourceAddress,
+  });
+  if (!signedTxXdr) {
+    throw new Error("Transaction signing was cancelled or rejected by user.");
+  }
+
+  onStateChange({ step: "submitting", message: "Submitting to Soroban RPC..." });
+  const signed = TransactionBuilder.fromXDR(signedTxXdr, Networks.TESTNET);
+  const sent = await rpcServer.sendTransaction(signed);
+
+  if (sent.status === "ERROR") {
+    throw new Error("The network rejected the transaction.");
+  }
+
+  const confirmed = await waitForConfirmation(rpcServer, sent.hash);
+  return { hash: sent.hash, returnValue: confirmed.returnValue };
+}
+
+/**
+ * Create and fund an escrow in one transaction.
+ *
  * @param {Object} params
  * @param {string} [params.senderAddress]
  * @param {string} [params.contractId]
- * @param {string} [params.token]
- * @param {number} params.amount
- * @param {string} [params.recipient]
+ * @param {string} [params.token]      "XLM" or a token contract address
+ * @param {number}  params.amount      Amount in XLM
+ * @param {string}  params.recipient   Receiver Stellar address
  * @param {string} [params.title]
  * @param {string} [params.releaseCondition]
  * @param {number|null} [params.timelockDays]
  * @param {number|null} [params.inspectionDays]
- * @param {(state: { step: string; message: string; result?: any; error?: any }) => void} [params.onStateChange]
+ * @param {(state: object) => void} [params.onStateChange]
  */
 export async function submitEscrowDeposit({
   senderAddress,
-  contractId = DEFAULT_ESCROW_CONTRACT_ID,
-  token = "USDC",
+  contractId,
+  token = "XLM",
   amount,
-  recipient = "",
+  recipient,
   title = "",
   releaseCondition = "manual",
   timelockDays = null,
   inspectionDays = null,
-  onStateChange = (_state) => {},
+  onStateChange = () => {},
 }) {
-  let activeAddress = senderAddress;
-
   try {
-    // 1. Ensure wallet is connected
+    let activeAddress = senderAddress;
     if (!activeAddress) {
       onStateChange({ step: "connecting", message: "Connecting Stellar wallet..." });
       activeAddress = await connectWallet();
     }
-
     if (!activeAddress) {
       throw new Error("Wallet connection required to deposit into escrow.");
     }
+    if (!recipient) {
+      throw new Error("A recipient address is required.");
+    }
+    const amountNum = Number(amount);
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      throw new Error("Enter an escrow amount greater than zero.");
+    }
 
-    const horizonServer = servers.getHorizonServer();
+    const targetContractId = requireContractId(contractId);
+    const tokenAddress = resolveTokenAddress(token);
     const rpcServer = servers.getRpcServer();
-
-    // 2. Fetch sender account sequence with auto-Friendbot funding on Testnet
-    onStateChange({ step: "simulating", message: "Preparing Soroban deposit transaction..." });
-    let account;
-    try {
-      account = await horizonServer.loadAccount(activeAddress);
-    } catch (err) {
-      // Auto-attempt Friendbot funding on Testnet if account is unfunded
-      onStateChange({ step: "funding", message: "Account unfunded. Funding via Stellar Friendbot..." });
-      try {
-        await fundWithFriendbot(activeAddress);
-        // Wait 1.5s for ledger indexing
-        await new Promise((res) => setTimeout(res, 1500));
-        account = await horizonServer.loadAccount(activeAddress);
-      } catch (fundErr) {
-        throw new Error(
-          `Account ${activeAddress.slice(0, 6)}...${activeAddress.slice(-4)} is unfunded on Testnet. Click 'Fund with Friendbot' to request testnet XLM.`
-        );
-      }
-    }
-
-    // 3. Construct Contract deposit invocation
-    const targetContractId = contractId || DEFAULT_ESCROW_CONTRACT_ID;
     const contract = new Contract(targetContractId);
-    
-    // Call contract "deposit" function
-    const depositOp = contract.call("deposit");
 
-    // 4. Build base transaction
-    const baseTx = new TransactionBuilder(account, {
-      fee: "100",
-      networkPassphrase: Networks.TESTNET,
-    })
-      .addOperation(depositOp)
-      .setTimeout(30)
-      .build();
+    onStateChange({ step: "simulating", message: "Preparing escrow transaction..." });
 
-    // 5. Simulate transaction on Soroban RPC
-    let preparedTx = baseTx;
-    try {
-      const simResult = await rpcServer.simulateTransaction(baseTx);
-      if (rpc.Api.isSimulationSuccess(simResult)) {
-        preparedTx = rpc.assembleTransaction(baseTx, simResult).build();
-      }
-    } catch (simError) {
-      console.warn("Soroban RPC simulation warning (proceeding with base fee transaction):", simError);
-    }
 
-    // 6. Request wallet cryptographic signature
-    onStateChange({ step: "signing", message: "Please approve the deposit transaction in your wallet..." });
-    const { signedTxXdr } = await kit.signTransaction(preparedTx.toXDR(), {
-      networkPassphrase: Networks.TESTNET,
-      address: activeAddress,
+    const timeLock = timelockDays
+      ? BigInt(Math.floor(Date.now() / 1000) + Math.floor(Number(timelockDays) * 86400))
+      : 0n;
+
+    const createOp = contract.call(
+      "create_and_deposit",
+      new Address(activeAddress).toScVal(),
+      new Address(recipient).toScVal(),
+      new Address(tokenAddress).toScVal(),
+      nativeToScVal(toStroops(amount), { type: "i128" }),
+      nativeToScVal(timeLock, { type: "u64" })
+    );
+
+    const { hash: txHash, returnValue } = await submitOperations({
+      rpcServer,
+      sourceAddress: activeAddress,
+      operations: [createOp],
+      onStateChange,
+      signMessage: "Please approve the escrow deposit in your wallet...",
     });
 
-    if (!signedTxXdr) {
-      throw new Error("Transaction signing was cancelled or rejected by user.");
-    }
-
-    // 7. Submit transaction to Soroban RPC network
-    onStateChange({ step: "submitting", message: "Submitting deposit to Soroban RPC..." });
-    const signedTx = TransactionBuilder.fromXDR(signedTxXdr, Networks.TESTNET);
-    
-    let txHash;
-    try {
-      const sendResponse = await rpcServer.sendTransaction(signedTx);
-      if (sendResponse.status === "PENDING" || sendResponse.status === "SUCCESS") {
-        txHash = sendResponse.hash;
-      } else if (sendResponse.errorResultXdr) {
-        throw new Error(`RPC submission error: ${sendResponse.status}`);
-      } else {
-        txHash = sendResponse.hash;
-      }
-    } catch (rpcErr) {
-      // Fallback submission via Horizon if RPC direct send encounters CORS or proxy issues
-      const horizonRes = await horizonServer.submitTransaction(signedTx);
-      txHash = horizonRes.hash;
-    }
-
-    // 8. Poll for transaction confirmation status
-    if (txHash) {
-      let attempts = 0;
-      while (attempts < 10) {
-        try {
-          const statusRes = await rpcServer.getTransaction(txHash);
-          if (statusRes.status === rpc.Api.GetTransactionStatus.SUCCESS) {
-            break;
-          } else if (statusRes.status === rpc.Api.GetTransactionStatus.FAILED) {
-            throw new Error("Soroban smart contract transaction failed on-chain.");
-          }
-        } catch (_) {
-          // Continue polling if not yet indexed
-        }
-        await new Promise((res) => setTimeout(res, 1000));
-        attempts++;
-      }
-    }
+    if (!returnValue) throw new Error(`Escrow confirmed in ${txHash}, but its ID was unavailable. Check the transaction on the explorer.`);
+    const escrowId = String(scValToNative(returnValue));
 
     const result = {
       success: true,
+      escrowId,
       senderAddress: activeAddress,
       contractId: targetContractId,
-      txHash: txHash || "0x_soroban_tx_confirmed",
+      txHash,
       token,
-      amount,
+      amount: amountNum,
       recipient,
       title,
       releaseCondition,
@@ -190,146 +273,170 @@ export async function submitEscrowDeposit({
     onStateChange({ step: "success", message: "Escrow deposit confirmed on Soroban!", result });
     return result;
   } catch (error) {
-    const errorMsg = error?.message || "Failed to submit deposit transaction to Soroban smart contract.";
-    onStateChange({ step: "error", message: errorMsg, error });
+    onStateChange({
+      step: "error",
+      message: error?.message || "Failed to submit escrow deposit.",
+      error,
+    });
     throw error;
   }
 }
 
 /**
- * Submit an escrow release/claim transaction to Soroban RPC
+ * Release escrowed funds to the receiver.
  * @param {Object} params
+ * @param {string | number} params.escrowId
  * @param {string} [params.recipientAddress]
  * @param {string} [params.contractId]
- * @param {(state: { step: string; message: string; result?: any; error?: any }) => void} [params.onStateChange]
+ * @param {(state: object) => void} [params.onStateChange]
  */
 export async function submitEscrowRelease({
+  escrowId,
   recipientAddress,
-  contractId = DEFAULT_ESCROW_CONTRACT_ID,
-  onStateChange = (_state) => {},
+  contractId,
+  onStateChange = () => {},
 }) {
-  let activeAddress = recipientAddress;
-
   try {
-    // 1. Ensure wallet is connected
+    if (escrowId === undefined || escrowId === null) {
+      throw new Error("An escrow id is required to release funds.");
+    }
+
+    let activeAddress = recipientAddress;
     if (!activeAddress) {
       onStateChange({ step: "connecting", message: "Connecting Stellar wallet..." });
       activeAddress = await connectWallet();
     }
-
     if (!activeAddress) {
       throw new Error("Wallet connection required to claim escrowed funds.");
     }
 
-    const horizonServer = servers.getHorizonServer();
+    const targetContractId = requireContractId(contractId);
     const rpcServer = servers.getRpcServer();
-
-    // 2. Fetch recipient account sequence with auto-Friendbot funding
-    onStateChange({ step: "simulating", message: "Preparing Soroban release transaction..." });
-    let account;
-    try {
-      account = await horizonServer.loadAccount(activeAddress);
-    } catch (err) {
-      onStateChange({ step: "funding", message: "Account unfunded. Funding via Stellar Friendbot..." });
-      try {
-        await fundWithFriendbot(activeAddress);
-        await new Promise((res) => setTimeout(res, 1500));
-        account = await horizonServer.loadAccount(activeAddress);
-      } catch (fundErr) {
-        throw new Error(
-          `Account ${activeAddress.slice(0, 6)}...${activeAddress.slice(-4)} is unfunded on Testnet. Click 'Fund with Friendbot' to request testnet XLM.`
-        );
-      }
-    }
-
-    // 3. Construct Contract release invocation
-    const targetContractId = contractId || DEFAULT_ESCROW_CONTRACT_ID;
     const contract = new Contract(targetContractId);
-    
-    // Call contract "release" function
-    const releaseOp = contract.call("release");
 
-    // 4. Build base transaction
-    const baseTx = new TransactionBuilder(account, {
-      fee: "100",
-      networkPassphrase: Networks.TESTNET,
-    })
-      .addOperation(releaseOp)
-      .setTimeout(30)
-      .build();
-
-    // 5. Simulate transaction on Soroban RPC
-    let preparedTx = baseTx;
-    try {
-      const simResult = await rpcServer.simulateTransaction(baseTx);
-      if (rpc.Api.isSimulationSuccess(simResult)) {
-        preparedTx = rpc.assembleTransaction(baseTx, simResult).build();
-      }
-    } catch (simError) {
-      console.warn("Soroban RPC simulation warning (proceeding with base fee transaction):", simError);
-    }
-
-    // 6. Request wallet cryptographic signature
-    onStateChange({ step: "signing", message: "Please approve the release transaction in your wallet..." });
-    const { signedTxXdr } = await kit.signTransaction(preparedTx.toXDR(), {
-      networkPassphrase: Networks.TESTNET,
-      address: activeAddress,
+    const { hash: txHash } = await submitOperations({
+      rpcServer,
+      sourceAddress: activeAddress,
+      operations: [
+        contract.call("release", nativeToScVal(BigInt(escrowId), { type: "u64" })),
+      ],
+      onStateChange,
+      signMessage: "Please approve the release transaction in your wallet...",
     });
-
-    if (!signedTxXdr) {
-      throw new Error("Transaction signing was cancelled or rejected by user.");
-    }
-
-    // 7. Submit transaction to Soroban RPC network
-    onStateChange({ step: "submitting", message: "Submitting release claim to Soroban RPC..." });
-    const signedTx = TransactionBuilder.fromXDR(signedTxXdr, Networks.TESTNET);
-
-    let txHash;
-    try {
-      const sendResponse = await rpcServer.sendTransaction(signedTx);
-      if (sendResponse.status === "PENDING" || sendResponse.status === "SUCCESS") {
-        txHash = sendResponse.hash;
-      } else {
-        txHash = sendResponse.hash;
-      }
-    } catch (rpcErr) {
-      // Fallback submission via Horizon
-      const horizonRes = await horizonServer.submitTransaction(signedTx);
-      txHash = horizonRes.hash;
-    }
-
-    // 8. Poll confirmation status
-    if (txHash) {
-      let attempts = 0;
-      while (attempts < 10) {
-        try {
-          const statusRes = await rpcServer.getTransaction(txHash);
-          if (statusRes.status === rpc.Api.GetTransactionStatus.SUCCESS) {
-            break;
-          } else if (statusRes.status === rpc.Api.GetTransactionStatus.FAILED) {
-            throw new Error("Soroban release smart contract transaction failed on-chain.");
-          }
-        } catch (_) {
-          // Continue polling
-        }
-        await new Promise((res) => setTimeout(res, 1000));
-        attempts++;
-      }
-    }
 
     const result = {
       success: true,
+      escrowId,
       recipientAddress: activeAddress,
       contractId: targetContractId,
-      txHash: txHash || "0x_soroban_release_confirmed",
+      txHash,
       claimedAt: new Date().toISOString(),
     };
 
-    onStateChange({ step: "success", message: "Escrow funds successfully released and claimed!", result });
+    onStateChange({ step: "success", message: "Escrow funds released!", result });
     return result;
   } catch (error) {
-    const errorMsg = error?.message || "Failed to submit release transaction to Soroban smart contract.";
-    onStateChange({ step: "error", message: errorMsg, error });
+    onStateChange({
+      step: "error",
+      message: error?.message || "Failed to release escrow funds.",
+      error,
+    });
     throw error;
   }
+}
+
+/**
+ * Reclaim escrowed funds back to the sender.
+ * @param {Object} params
+ * @param {string | number} params.escrowId
+ * @param {string} [params.senderAddress]
+ * @param {string} [params.contractId]
+ * @param {(state: object) => void} [params.onStateChange]
+ */
+export async function submitEscrowRefund({
+  escrowId,
+  senderAddress,
+  contractId,
+  onStateChange = () => {},
+}) {
+  try {
+    if (escrowId === undefined || escrowId === null) {
+      throw new Error("An escrow id is required to refund.");
+    }
+
+    let activeAddress = senderAddress;
+    if (!activeAddress) {
+      onStateChange({ step: "connecting", message: "Connecting Stellar wallet..." });
+      activeAddress = await connectWallet();
+    }
+    if (!activeAddress) {
+      throw new Error("Wallet connection required to refund an escrow.");
+    }
+
+    const targetContractId = requireContractId(contractId);
+    const rpcServer = servers.getRpcServer();
+    const contract = new Contract(targetContractId);
+
+    const { hash: txHash } = await submitOperations({
+      rpcServer,
+      sourceAddress: activeAddress,
+      operations: [
+        contract.call("refund", nativeToScVal(BigInt(escrowId), { type: "u64" })),
+      ],
+      onStateChange,
+      signMessage: "Please approve the refund transaction in your wallet...",
+    });
+
+    const result = {
+      success: true,
+      escrowId,
+      senderAddress: activeAddress,
+      contractId: targetContractId,
+      txHash,
+      refundedAt: new Date().toISOString(),
+    };
+
+    onStateChange({ step: "success", message: "Escrow refunded to sender.", result });
+    return result;
+  } catch (error) {
+    onStateChange({
+      step: "error",
+      message: error?.message || "Failed to refund escrow.",
+      error,
+    });
+    throw error;
+  }
+}
+
+/** Read a single escrow by id. Returns null if it does not exist. */
+export async function getEscrow(escrowId, contractId) {
+  const targetContractId = requireContractId(contractId);
+  const rpcServer = servers.getRpcServer();
+  const contract = new Contract(targetContractId);
+
+  const tx = new TransactionBuilder(new Account("GBH2MIGQ3TA7WWADXM6UIBJ7I73NRS7BVUX324JFC4VTFZXIPWPZLYSO", "0"), {
+    fee: BASE_FEE,
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(
+      contract.call("get_escrow", nativeToScVal(BigInt(escrowId), { type: "u64" }))
+    )
+    .setTimeout(30)
+    .build();
+
+  const sim = await rpcServer.simulateTransaction(tx);
+  if (!rpc.Api.isSimulationSuccess(sim) || !sim.result) return null;
+  const native = scValToNative(sim.result.retval);
+  if (!native) return null;
+
+  return {
+    id: Number(native.id),
+    sender: native.sender,
+    receiver: native.receiver,
+    token: native.token,
+    amount: fromStroops(native.amount),
+    timeLock: Number(native.time_lock),
+    status: native.status, // "Created" | "Locked" | "Released" | "Refunded"
+    createdAt: Number(native.created_at),
+  };
 }

@@ -157,6 +157,20 @@ impl EscrowContract {
         Ok(id)
     }
 
+    /// Create and fund an escrow atomically in one Soroban invocation.
+    pub fn create_and_deposit(
+        env: Env,
+        sender: Address,
+        receiver: Address,
+        token: Address,
+        amount: i128,
+        time_lock: u64,
+    ) -> Result<u64, Error> {
+        let id = Self::create_escrow(env.clone(), sender, receiver, token, amount, time_lock)?;
+        Self::deposit(env, id)?;
+        Ok(id)
+    }
+
     /// Transfer the escrowed amount from the sender into the contract.
     pub fn deposit(env: Env, id: u64) -> Result<Status, Error> {
         let key = DataKey::Escrow(id);

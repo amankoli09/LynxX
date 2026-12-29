@@ -104,3 +104,20 @@ fn escrows_are_independent() {
     assert_eq!(client.status(&b), Status::Created);
     assert_eq!(client.escrow_count(), 2);
 }
+
+#[test]
+fn atomic_create_and_deposit_returns_actual_id() {
+    let (env, sender, receiver, token, client) = setup();
+    let id = client.create_and_deposit(
+        &sender,
+        &receiver,
+        &token,
+        &500,
+        &(env.ledger().timestamp() + 100),
+    );
+    assert_eq!(client.status(&id), Status::Locked);
+    assert_eq!(
+        token::Client::new(&env, &token).balance(&client.address),
+        500
+    );
+}
