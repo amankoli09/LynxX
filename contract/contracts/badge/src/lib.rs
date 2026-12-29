@@ -6,6 +6,9 @@
 //! cumulative contribution (Bronze / Silver / Gold) and tracks how many unique
 //! donors have minted a badge. Only the registered fund contract is allowed to
 //! call `award` — this is the trust boundary for the cross-contract call.
+const TTL_THRESHOLD: u32 = 100_000;
+const TTL_EXTEND_TO: u32 = 518_400;
+
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, Address, Env,
 };
@@ -63,6 +66,7 @@ impl BadgeContract {
         let s = env.storage().instance();
         s.set(&DataKey::Admin, &admin);
         s.set(&DataKey::Minted, &0u32);
+        s.extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
     /// Award (or upgrade) a donor's badge based on their cumulative `total`.
@@ -86,6 +90,10 @@ impl BadgeContract {
                 s.set(&DataKey::Minted, &(minted + 1));
             }
             env.storage().persistent().set(&key, &new_tier);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            s.extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
             BadgeAwarded {
                 donor,
                 tier: new_tier,

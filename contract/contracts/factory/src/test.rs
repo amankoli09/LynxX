@@ -82,3 +82,30 @@ fn test_factory_deploy_multiple_campaigns() {
     assert_eq!(fund2.owner(), owner2);
     assert_eq!(fund2.goal(), 20_000);
 }
+
+#[test]
+fn rejects_invalid_campaign_params() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let fund_wasm = include_bytes!("../../../target/wasm32v1-none/release/fund.wasm");
+    let hash = env.deployer().upload_contract_wasm(fund_wasm.as_slice());
+    let id = env.register(FactoryContract, (hash,));
+    let factory = FactoryContractClient::new(&env, &id);
+    let owner = Address::generate(&env);
+    let token = Address::generate(&env);
+    let deadline = env.ledger().timestamp() + 1000;
+    let milestones = soroban_sdk::vec![&env, 100i128];
+    assert_eq!(
+        factory.try_create_campaign(&owner, &token, &0, &deadline, &milestones),
+        Err(Ok(Error::ZeroGoal))
+    );
+    assert_eq!(
+        factory.try_create_campaign(&owner, &token, &100, &0, &milestones),
+        Err(Ok(Error::DeadlineInPast))
+    );
+    let empty = soroban_sdk::vec![&env];
+    assert_eq!(
+        factory.try_create_campaign(&owner, &token, &100, &deadline, &empty),
+        Err(Ok(Error::EmptyMilestones))
+    );
+}
