@@ -1,64 +1,92 @@
 #![no_std]
+//! LynxX Escrow — multi-escrow registry.
+//!
+//! One deployed contract holds many independent escrows, each identified by a
+//! `u64` id. Terms (sender, receiver, token, amount, time lock) are supplied at
+//! creation time instead of at deploy time, so a single deployment serves every
+//! user of the app.
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, token, Address, Env,
 };
 
-/// Status enum representing the escrow lifecycle state machine on Soroban:
-/// - `Deposit`: Funds deposited into the contract
-/// - `Locked`: Funds locked under release/timelock condition
-/// - `Released`: Escrowed funds released to recipient
-/// - `Refunded`: Escrowed funds refunded back to depositor
+/// Bump storage entries when they are within this many ledgers of expiry.
+const TTL_THRESHOLD: u32 = 100_000;
+/// Extend storage entries to this many ledgers (~30 days at 5s/ledger).
+const TTL_EXTEND_TO: u32 = 518_400;
+
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
-    Deposit,
+    Created,
     Locked,
     Released,
     Refunded,
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Escrow {
+    pub id: u64,
+    pub sender: Address,
+    pub receiver: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub time_lock: u64,
+    pub status: Status,
+    pub created_at: u64,
+}
+
+#[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
-    Sender,   // party depositing funds
-    Receiver, // party receiving funds on release
-    Token,    // SAC address of the escrowed asset
-    Amount,   // amount to be escrowed (stroops)
-    TimeLock, // timestamp after which release no longer needs the sender's signature
-    Status,   // current lifecycle state
+    NextId,
+    Escrow(u64),
 }
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum Error {
-    AlreadyDeposited = 1, // deposit called outside the Deposit state
-    NotLocked = 2,        // release/refund called outside the Locked state
+    ZeroAmount = 1,
+    SameParty = 2,
+    NotFound = 3,
+    AlreadyDeposited = 4,
+    NotLocked = 5,
 }
 
-/// Emitted when the sender deposits funds into the escrow.
+#[contractevent]
+#[derive(Clone)]
+pub struct EscrowCreated {
+    #[topic]
+    pub id: u64,
+    pub sender: Address,
+    pub receiver: Address,
+    pub amount: i128,
+}
+
 #[contractevent]
 #[derive(Clone)]
 pub struct Deposited {
     #[topic]
+    pub id: u64,
     pub from: Address,
     pub amount: i128,
 }
 
-/// Emitted when escrowed funds are released to the receiver.
 #[contractevent]
 #[derive(Clone)]
 pub struct ReleasedEvent {
     #[topic]
+    pub id: u64,
     pub to: Address,
     pub amount: i128,
 }
 
-/// Emitted when escrowed funds are refunded back to the sender.
 #[contractevent]
 #[derive(Clone)]
 pub struct RefundedEvent {
     #[topic]
+    pub id: u64,
     pub to: Address,
     pub amount: i128,
 }
@@ -68,129 +96,211 @@ pub struct EscrowContract;
 
 #[contractimpl]
 impl EscrowContract {
-    /// Initialize the escrow terms at deploy time.
-    pub fn __constructor(
+    pub fn __constructor(env: Env) {
+        env.storage().instance().set(&DataKey::NextId, &0u64);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    /// Create a new escrow. Terms are fixed here; funds move on `deposit`.
+    pub fn create_escrow(
         env: Env,
         sender: Address,
         receiver: Address,
         token: Address,
         amount: i128,
         time_lock: u64,
-    ) {
-        let s = env.storage().instance();
-        s.set(&DataKey::Sender, &sender);
-        s.set(&DataKey::Receiver, &receiver);
-        s.set(&DataKey::Token, &token);
-        s.set(&DataKey::Amount, &amount);
-        s.set(&DataKey::TimeLock, &time_lock);
-        s.set(&DataKey::Status, &Status::Deposit);
+    ) -> Result<u64, Error> {
+        sender.require_auth();
+
+        if amount <= 0 {
+            return Err(Error::ZeroAmount);
+        }
+        if sender == receiver {
+            return Err(Error::SameParty);
+        }
+
+        let mut next_id: u64 = env.storage().instance().get(&DataKey::NextId).unwrap_or(0);
+        let id = next_id;
+        next_id += 1;
+        env.storage().instance().set(&DataKey::NextId, &next_id);
+
+        let escrow = Escrow {
+            id,
+            sender: sender.clone(),
+            receiver: receiver.clone(),
+            token,
+            amount,
+            time_lock,
+            status: Status::Created,
+            created_at: env.ledger().timestamp(),
+        };
+
+        let key = DataKey::Escrow(id);
+        env.storage().persistent().set(&key, &escrow);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        EscrowCreated {
+            id,
+            sender,
+            receiver,
+            amount,
+        }
+        .publish(&env);
+
+        Ok(id)
     }
 
-    /// Transfer the escrowed amount from the sender into the contract and
-    /// move the state to `Locked`. Requires the sender's authorization.
-    pub fn deposit(env: Env) -> Result<Status, Error> {
-        let s = env.storage().instance();
-        let status: Status = s.get(&DataKey::Status).unwrap();
-        if status != Status::Deposit {
+    /// Create and fund an escrow atomically in one Soroban invocation.
+    pub fn create_and_deposit(
+        env: Env,
+        sender: Address,
+        receiver: Address,
+        token: Address,
+        amount: i128,
+        time_lock: u64,
+    ) -> Result<u64, Error> {
+        let id = Self::create_escrow(env.clone(), sender, receiver, token, amount, time_lock)?;
+        Self::deposit(env, id)?;
+        Ok(id)
+    }
+
+    /// Transfer the escrowed amount from the sender into the contract.
+    pub fn deposit(env: Env, id: u64) -> Result<Status, Error> {
+        let key = DataKey::Escrow(id);
+        let mut escrow: Escrow = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+
+        if escrow.status != Status::Created {
             return Err(Error::AlreadyDeposited);
         }
 
-        let sender: Address = s.get(&DataKey::Sender).unwrap();
-        sender.require_auth();
+        escrow.sender.require_auth();
 
-        let token: Address = s.get(&DataKey::Token).unwrap();
-        let amount: i128 = s.get(&DataKey::Amount).unwrap();
-        token::Client::new(&env, &token).transfer(&sender, env.current_contract_address(), &amount);
+        token::Client::new(&env, &escrow.token).transfer(
+            &escrow.sender,
+            env.current_contract_address(),
+            &escrow.amount,
+        );
 
-        s.set(&DataKey::Status, &Status::Locked);
+        escrow.status = Status::Locked;
+        env.storage().persistent().set(&key, &escrow);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
         Deposited {
-            from: sender,
-            amount,
+            id,
+            from: escrow.sender.clone(),
+            amount: escrow.amount,
         }
         .publish(&env);
+
         Ok(Status::Locked)
     }
 
-    /// Release escrowed funds to the receiver. Before the time-lock expires
-    /// this requires the sender's authorization; once it has expired, anyone
-    /// may trigger the release.
-    pub fn release(env: Env) -> Result<Status, Error> {
-        let s = env.storage().instance();
-        let status: Status = s.get(&DataKey::Status).unwrap();
-        if status != Status::Locked {
+    /// Release escrowed funds to the receiver. Before the time lock expires the
+    /// sender must authorize; after it expires anyone may trigger the release.
+    pub fn release(env: Env, id: u64) -> Result<Status, Error> {
+        let key = DataKey::Escrow(id);
+        let mut escrow: Escrow = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+
+        if escrow.status != Status::Locked {
             return Err(Error::NotLocked);
         }
 
-        let sender: Address = s.get(&DataKey::Sender).unwrap();
-        let time_lock: u64 = s.get(&DataKey::TimeLock).unwrap();
-        if env.ledger().timestamp() < time_lock {
-            sender.require_auth();
+        let now = env.ledger().timestamp();
+        let needs_sender_auth = escrow.time_lock == 0 || now < escrow.time_lock;
+        if needs_sender_auth {
+            escrow.sender.require_auth();
         }
 
-        let receiver: Address = s.get(&DataKey::Receiver).unwrap();
-        let token: Address = s.get(&DataKey::Token).unwrap();
-        let amount: i128 = s.get(&DataKey::Amount).unwrap();
-        token::Client::new(&env, &token).transfer(
+        token::Client::new(&env, &escrow.token).transfer(
             &env.current_contract_address(),
-            &receiver,
-            &amount,
+            &escrow.receiver,
+            &escrow.amount,
         );
 
-        s.set(&DataKey::Status, &Status::Released);
+        escrow.status = Status::Released;
+        env.storage().persistent().set(&key, &escrow);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
         ReleasedEvent {
-            to: receiver,
-            amount,
+            id,
+            to: escrow.receiver.clone(),
+            amount: escrow.amount,
         }
         .publish(&env);
+
         Ok(Status::Released)
     }
 
-    /// Reclaim escrowed funds back to the sender before they have been
-    /// released. Requires the sender's authorization.
-    pub fn refund(env: Env) -> Result<Status, Error> {
-        let s = env.storage().instance();
-        let status: Status = s.get(&DataKey::Status).unwrap();
-        if status != Status::Locked {
+    /// Reclaim escrowed funds back to the sender before release.
+    pub fn refund(env: Env, id: u64) -> Result<Status, Error> {
+        let key = DataKey::Escrow(id);
+        let mut escrow: Escrow = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+
+        if escrow.status != Status::Locked {
             return Err(Error::NotLocked);
         }
 
-        let sender: Address = s.get(&DataKey::Sender).unwrap();
-        sender.require_auth();
+        escrow.sender.require_auth();
 
-        let token: Address = s.get(&DataKey::Token).unwrap();
-        let amount: i128 = s.get(&DataKey::Amount).unwrap();
-        token::Client::new(&env, &token).transfer(
+        token::Client::new(&env, &escrow.token).transfer(
             &env.current_contract_address(),
-            &sender,
-            &amount,
+            &escrow.sender,
+            &escrow.amount,
         );
 
-        s.set(&DataKey::Status, &Status::Refunded);
+        escrow.status = Status::Refunded;
+        env.storage().persistent().set(&key, &escrow);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
-        RefundedEvent { to: sender, amount }.publish(&env);
+        RefundedEvent {
+            id,
+            to: escrow.sender.clone(),
+            amount: escrow.amount,
+        }
+        .publish(&env);
+
         Ok(Status::Refunded)
     }
 
     // ── read-only views ──
-    pub fn status(env: Env) -> Status {
-        env.storage().instance().get(&DataKey::Status).unwrap()
+    pub fn get_escrow(env: Env, id: u64) -> Option<Escrow> {
+        env.storage().persistent().get(&DataKey::Escrow(id))
     }
-    pub fn sender(env: Env) -> Address {
-        env.storage().instance().get(&DataKey::Sender).unwrap()
+    pub fn escrow_count(env: Env) -> u64 {
+        env.storage().instance().get(&DataKey::NextId).unwrap_or(0)
     }
-    pub fn receiver(env: Env) -> Address {
-        env.storage().instance().get(&DataKey::Receiver).unwrap()
-    }
-    pub fn token(env: Env) -> Address {
-        env.storage().instance().get(&DataKey::Token).unwrap()
-    }
-    pub fn amount(env: Env) -> i128 {
-        env.storage().instance().get(&DataKey::Amount).unwrap()
-    }
-    pub fn time_lock(env: Env) -> u64 {
-        env.storage().instance().get(&DataKey::TimeLock).unwrap()
+    pub fn status(env: Env, id: u64) -> Status {
+        let escrow: Escrow = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(id))
+            .unwrap();
+        escrow.status
     }
 }
 

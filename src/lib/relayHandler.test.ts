@@ -83,6 +83,6 @@ describe('relay HTTP boundary', () => {
 
   it('rejects oversized requests before parsing', async () => {
     fixture();
-    expect((await handleRelay(request({ xdr: 'a'.repeat(40_000) }), 'xdr')).status).toBe(400);
+    expect((await handleRelay(request({ xdr: 'a'.repeat(40_000) }), 'xdr')).status).toBe(413);
   });
 });

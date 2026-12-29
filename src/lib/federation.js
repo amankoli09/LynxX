@@ -102,29 +102,15 @@ export async function checkCashTagAvailability(handle, currentAddress = "") {
  * Claim a CashTag for a given wallet address
  */
 export async function claimCashTag(handle, address) {
-  await new Promise((resolve) => setTimeout(resolve, 400));
-
   const check = await checkCashTagAvailability(handle, address);
-  if (!check.available) {
-    throw new Error(check.reason || "Handle unavailable");
-  }
-
-  const clean = check.cleanHandle || handle.trim().toLowerCase();
-  const fullTag = `${clean}*lynxx.app`;
-
-  // Update DB
-  const db = getCashTagDb();
-
-  // If user previously owned another handle, optionally clear old handle or keep alias
-  db[clean] = address;
-  saveCashTagDb(db);
-
-  // Save to user storage
+  if (!check.available) throw new Error(check.reason || "Handle unavailable");
+  const { registerCashtag } = await import("./cashtagClient");
+  await registerCashtag(check.cleanHandle, address);
+  const fullTag = `${check.cleanHandle}*lynxx.app`;
   if (typeof window !== "undefined") {
     localStorage.setItem(`${USER_TAG_PREFIX}${address}`, fullTag);
   }
-
-  return { success: true, cashtag: fullTag, handle: clean };
+  return { success: true, cashtag: fullTag, handle: check.cleanHandle };
 }
 
 /**

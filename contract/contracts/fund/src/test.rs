@@ -62,39 +62,28 @@ fn donate_updates_state() {
 #[test]
 fn withdraw_transfers_to_owner() {
     let (env, owner, donor, token_addr, client) = setup();
-    client.donate(&donor, &300);
-
+    client.donate(&donor, &500);
     let token_client = token::Client::new(&env, &token_addr);
-    assert_eq!(token_client.balance(&client.address), 300);
-
-    let withdrawn = client.withdraw_milestone();
-    assert_eq!(withdrawn, 250); // Unlocks the first milestone (250)
-    assert_eq!(token_client.balance(&owner), 250);
-    assert_eq!(token_client.balance(&client.address), 50);
+    assert_eq!(client.withdraw_milestone(), 500);
+    assert_eq!(token_client.balance(&owner), 500);
+    assert_eq!(token_client.balance(&client.address), 0);
 }
 
 #[test]
 fn withdraw_milestone_success() {
     let (_env, _owner, donor, _token, client) = setup();
-
-    // Donate 200, which is below the 250 milestone.
+    client.donate(&donor, &300);
+    assert_eq!(
+        client.try_withdraw_milestone(),
+        Err(Ok(Error::GoalNotReached))
+    );
+    assert_eq!(client.try_withdraw(), Err(Ok(Error::GoalNotReached)));
     client.donate(&donor, &200);
-    let res = client.try_withdraw_milestone();
-    assert_eq!(res, Err(Ok(Error::MilestoneNotReached)));
-
-    // Donate 100 more, total 300. This unlocks the 250 milestone.
-    client.donate(&donor, &100);
-    let withdrawn = client.withdraw_milestone();
-    assert_eq!(withdrawn, 250);
-
-    // Trying to withdraw again should fail, as no new milestone is reached
-    let res2 = client.try_withdraw_milestone();
-    assert_eq!(res2, Err(Ok(Error::MilestoneNotReached)));
-
-    // Donate 200 more, total 500. This unlocks the 500 milestone.
-    client.donate(&donor, &200);
-    let withdrawn2 = client.withdraw_milestone();
-    assert_eq!(withdrawn2, 250); // 500 - 250 already withdrawn = 250
+    assert_eq!(client.withdraw_milestone(), 500);
+    assert_eq!(
+        client.try_withdraw_milestone(),
+        Err(Ok(Error::MilestoneNotReached))
+    );
 }
 
 #[test]
@@ -119,7 +108,7 @@ fn closes_when_goal_reached() {
 fn withdraw_empty_fails() {
     let (_env, _owner, _donor, _token, client) = setup();
     let res = client.try_withdraw_milestone();
-    assert_eq!(res, Err(Ok(Error::MilestoneNotReached)));
+    assert_eq!(res, Err(Ok(Error::GoalNotReached)));
 }
 
 #[test]

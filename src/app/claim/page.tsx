@@ -26,6 +26,7 @@ function ClaimContent() {
   const searchParams = useSearchParams();
   
   const contractId = searchParams.get("c") || "";
+  const escrowId = searchParams.get("id") || "";
   const rawAmt = searchParams.get("amt") || "";
   const token = (searchParams.get("token") || "USDC").toUpperCase();
   const fromAddress = searchParams.get("from") || "";
@@ -34,7 +35,7 @@ function ClaimContent() {
   const isValidAmount = Number.isFinite(amountNumber) && amountNumber > 0;
   const isValidContract = contractId.trim().length > 0;
 
-  const isValidLink = isValidAmount && isValidContract;
+  const isValidLink = isValidAmount && isValidContract && /^\d+$/.test(escrowId);
 
   const [copied, setCopied] = useState(false);
   const [isClaiming, setIsClaiming] = useState(false);
@@ -66,7 +67,8 @@ function ClaimContent() {
     try {
       const result = await submitEscrowRelease({
         contractId: contractId || DEFAULT_ESCROW_CONTRACT_ID,
-        onStateChange: (state) => {
+        escrowId,
+        onStateChange: (state: { step?: string; message?: string }) => {
           if (state.message) setClaimStatusMsg(state.message);
           if (state.step === "connecting") {
             sonnerToast.info("Connecting Stellar wallet...");

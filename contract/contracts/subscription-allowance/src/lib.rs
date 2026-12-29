@@ -2,6 +2,9 @@
 
 use soroban_sdk::{contract, contracterror, contractimpl, contracttype, token, Address, Env};
 
+const TTL_THRESHOLD: u32 = 100_000;
+const TTL_EXTEND_TO: u32 = 518_400;
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Allowance {
@@ -39,13 +42,25 @@ pub struct SubscriptionAllowanceContract;
 #[contractimpl]
 impl SubscriptionAllowanceContract {
     pub fn __constructor(env: Env, token: Address, min_amount: i128, max_interval: u64) {
-        env.storage().instance().set(&DataKey::Token, &token);
-        env.storage()
-            .instance()
-            .set(&DataKey::MinAmount, &min_amount);
-        env.storage()
-            .instance()
-            .set(&DataKey::MaxInterval, &max_interval);
+        let s = env.storage().instance();
+        s.set(&DataKey::Token, &token);
+        s.set(&DataKey::MinAmount, &min_amount);
+        s.set(&DataKey::MaxInterval, &max_interval);
+        s.extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    /// Approve this contract as a spender for `amount` of the subscription
+    /// token. `execute_pull` moves funds with `transfer_from`, so the user must
+    /// grant this allowance (SEP-41) before a merchant can pull.
+    pub fn approve(env: Env, user: Address, amount: i128, expiration_ledger: u32) {
+        user.require_auth();
+        let token_address: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+        token::Client::new(&env, &token_address).approve(
+            &user,
+            &env.current_contract_address(),
+            &amount,
+            &expiration_ledger,
+        );
     }
 
     pub fn set_allowance(
@@ -66,7 +81,7 @@ impl SubscriptionAllowanceContract {
             .storage()
             .instance()
             .get(&DataKey::MaxInterval)
-            .unwrap_or(2592000);
+            .unwrap_or(2_592_000);
 
         if amount < min_amount {
             return Err(ContractError::AmountTooLow);
@@ -75,18 +90,19 @@ impl SubscriptionAllowanceContract {
             return Err(ContractError::IntervalTooLong);
         }
 
-        let current_time = env.ledger().timestamp();
-
         let allowance = Allowance {
             merchant: merchant.clone(),
             amount,
             interval,
-            last_pull_timestamp: current_time,
+            last_pull_timestamp: env.ledger().timestamp(),
             is_active: true,
         };
 
-        let key = DataKey::Allowance(user.clone(), merchant.clone());
-        env.storage().instance().set(&key, &allowance);
+        let key = DataKey::Allowance(user, merchant);
+        env.storage().persistent().set(&key, &allowance);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
         Ok(allowance)
     }
@@ -97,20 +113,18 @@ impl SubscriptionAllowanceContract {
         let key = DataKey::Allowance(user.clone(), merchant.clone());
         let mut allowance: Allowance = env
             .storage()
-            .instance()
+            .persistent()
             .get(&key)
             .ok_or(ContractError::AllowanceNotFound)?;
 
         if !allowance.is_active {
             return Err(ContractError::AllowanceInactive);
         }
-
         if allowance.merchant != merchant {
             return Err(ContractError::NotAuthorized);
         }
 
         let current_time = env.ledger().timestamp();
-
         if current_time < allowance.last_pull_timestamp + allowance.interval {
             return Err(ContractError::TimeIntervalNotElapsed);
         }
@@ -123,10 +137,20 @@ impl SubscriptionAllowanceContract {
 
         let amount = allowance.amount;
 
-        token::Client::new(&env, &token_address).transfer(&user, &merchant, &amount);
+        // Pull through the user's SEP-41 allowance. The user approved this
+        // contract as spender via `approve`; the contract is the `from`.
+        token::Client::new(&env, &token_address).transfer_from(
+            &env.current_contract_address(),
+            &user,
+            &merchant,
+            &amount,
+        );
 
         allowance.last_pull_timestamp = current_time;
-        env.storage().instance().set(&key, &allowance);
+        env.storage().persistent().set(&key, &allowance);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
         Ok(amount)
     }
@@ -138,7 +162,7 @@ impl SubscriptionAllowanceContract {
     ) -> Result<Allowance, ContractError> {
         let key = DataKey::Allowance(user, merchant);
         env.storage()
-            .instance()
+            .persistent()
             .get(&key)
             .ok_or(ContractError::AllowanceNotFound)
     }
@@ -150,15 +174,18 @@ impl SubscriptionAllowanceContract {
     ) -> Result<bool, ContractError> {
         user.require_auth();
 
-        let key = DataKey::Allowance(user.clone(), merchant.clone());
+        let key = DataKey::Allowance(user, merchant);
         let mut allowance: Allowance = env
             .storage()
-            .instance()
+            .persistent()
             .get(&key)
             .ok_or(ContractError::AllowanceNotFound)?;
 
         allowance.is_active = !allowance.is_active;
-        env.storage().instance().set(&key, &allowance);
+        env.storage().persistent().set(&key, &allowance);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
         Ok(allowance.is_active)
     }
@@ -171,7 +198,7 @@ impl SubscriptionAllowanceContract {
         let key = DataKey::Allowance(user, merchant);
         let allowance: Allowance = env
             .storage()
-            .instance()
+            .persistent()
             .get(&key)
             .ok_or(ContractError::AllowanceNotFound)?;
 
@@ -195,11 +222,11 @@ impl SubscriptionAllowanceContract {
         let key = DataKey::Allowance(user, merchant);
         let _allowance: Allowance = env
             .storage()
-            .instance()
+            .persistent()
             .get(&key)
             .ok_or(ContractError::AllowanceNotFound)?;
 
-        env.storage().instance().remove(&key);
+        env.storage().persistent().remove(&key);
 
         Ok(true)
     }
@@ -208,27 +235,30 @@ impl SubscriptionAllowanceContract {
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, Env};
+    use soroban_sdk::testutils::Ledger as _;
+    use soroban_sdk::{testutils::Address as _, token, Address, Env};
 
-    fn setup() -> (
+    fn setup<'a>() -> (
         Env,
         Address,
         Address,
         Address,
-        SubscriptionAllowanceContractClient<'static>,
+        SubscriptionAllowanceContractClient<'a>,
     ) {
         let env = Env::default();
         env.mock_all_auths();
 
-        let token = Address::generate(&env);
+        let admin = Address::generate(&env);
+        let sac = env.register_stellar_asset_contract_v2(admin);
+        let token = sac.address();
+
         let user = Address::generate(&env);
         let merchant = Address::generate(&env);
-        let min_amount: i128 = 100;
-        let max_interval: u64 = 2592000;
+        token::StellarAssetClient::new(&env, &token).mint(&user, &100_000);
 
         let contract_id = env.register(
             SubscriptionAllowanceContract,
-            (token.clone(), min_amount, max_interval),
+            (token.clone(), 100i128, 2_592_000u64),
         );
         let client = SubscriptionAllowanceContractClient::new(&env, &contract_id);
 
@@ -238,80 +268,46 @@ mod test {
     #[test]
     fn test_set_allowance() {
         let (_env, _token, user, merchant, client) = setup();
-
-        let amount = 500;
-        let interval = 86400;
-
-        let allowance = client.set_allowance(&user, &merchant, &amount, &interval);
+        let allowance = client.set_allowance(&user, &merchant, &500, &86_400);
         assert_eq!(allowance.merchant, merchant);
-        assert_eq!(allowance.amount, amount);
-        assert_eq!(allowance.interval, interval);
+        assert_eq!(allowance.amount, 500);
+        assert_eq!(allowance.interval, 86_400);
         assert!(allowance.is_active);
     }
 
     #[test]
     fn test_set_allowance_invalid_amount() {
         let (_env, _token, user, merchant, client) = setup();
-        let result = client.try_set_allowance(&user, &merchant, &50, &86400);
+        let result = client.try_set_allowance(&user, &merchant, &50, &86_400);
         assert_eq!(result, Err(Ok(ContractError::AmountTooLow)));
     }
 
     #[test]
     fn test_set_allowance_invalid_interval() {
         let (_env, _token, user, merchant, client) = setup();
-        let result = client.try_set_allowance(&user, &merchant, &500, &5184000);
+        let result = client.try_set_allowance(&user, &merchant, &500, &5_184_000);
         assert_eq!(result, Err(Ok(ContractError::IntervalTooLong)));
-    }
-
-    #[test]
-    fn test_get_allowance() {
-        let (_env, _token, user, merchant, client) = setup();
-
-        let amount = 500;
-        let interval = 86400;
-        client.set_allowance(&user, &merchant, &amount, &interval);
-
-        let allowance = client.get_allowance(&user, &merchant);
-        assert_eq!(allowance.merchant, merchant);
-        assert_eq!(allowance.amount, amount);
-        assert_eq!(allowance.interval, interval);
-        assert!(allowance.is_active);
     }
 
     #[test]
     fn test_toggle_allowance() {
         let (_env, _token, user, merchant, client) = setup();
-
-        let amount = 500;
-        let interval = 86400;
-        client.set_allowance(&user, &merchant, &amount, &interval);
-
-        let is_active = client.toggle_allowance(&user, &merchant);
-        assert!(!is_active);
+        client.set_allowance(&user, &merchant, &500, &86_400);
+        assert!(!client.toggle_allowance(&user, &merchant));
     }
 
     #[test]
     fn test_get_time_remaining() {
         let (_env, _token, user, merchant, client) = setup();
-
-        let amount = 500;
-        let interval = 2592000;
-        client.set_allowance(&user, &merchant, &amount, &interval);
-
-        let remaining = client.get_time_remaining(&user, &merchant);
-        assert_eq!(remaining, interval);
+        client.set_allowance(&user, &merchant, &500, &2_592_000);
+        assert_eq!(client.get_time_remaining(&user, &merchant), 2_592_000);
     }
 
     #[test]
     fn test_cancel_allowance() {
         let (_env, _token, user, merchant, client) = setup();
-
-        let amount = 500;
-        let interval = 86400;
-        client.set_allowance(&user, &merchant, &amount, &interval);
-
-        let result = client.cancel_allowance(&user, &merchant);
-        assert!(result);
+        client.set_allowance(&user, &merchant, &500, &86_400);
+        assert!(client.cancel_allowance(&user, &merchant));
     }
 
     #[test]
@@ -319,5 +315,31 @@ mod test {
         let (_env, _token, user, merchant, client) = setup();
         let result = client.try_execute_pull(&merchant, &user);
         assert_eq!(result, Err(Ok(ContractError::AllowanceNotFound)));
+    }
+
+    /// The path the old code could never reach: an approved user actually gets
+    /// pulled. This is the regression test for the `require_auth` bug.
+    #[test]
+    fn test_execute_pull_transfers_after_approval() {
+        let (env, token, user, merchant, client) = setup();
+
+        // User approves the contract as spender, then sets the allowance.
+        client.approve(&user, &10_000, &(env.ledger().sequence() + 1000));
+        client.set_allowance(&user, &merchant, &500, &86_400);
+
+        // Advance past the interval.
+        env.ledger()
+            .set_timestamp(env.ledger().timestamp() + 86_401);
+
+        let pulled = client.execute_pull(&merchant, &user);
+        assert_eq!(pulled, 500);
+
+        let tc = token::Client::new(&env, &token);
+        assert_eq!(tc.balance(&merchant), 500);
+        assert_eq!(tc.balance(&user), 99_500);
+
+        // Pulling again immediately must fail — interval has not elapsed.
+        let again = client.try_execute_pull(&merchant, &user);
+        assert_eq!(again, Err(Ok(ContractError::TimeIntervalNotElapsed)));
     }
 }

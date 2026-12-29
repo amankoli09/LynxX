@@ -1,140 +1,123 @@
 #![cfg(test)]
-
 use super::*;
-use soroban_sdk::{testutils::Address as _, testutils::Ledger, token, Address, Env};
+use soroban_sdk::{testutils::Address as _, token, Address, Env};
 
-fn create_token<'a>(e: &Env, admin: &Address) -> (Address, token::StellarAssetClient<'a>) {
-    let sac = e.register_stellar_asset_contract_v2(admin.clone());
-    let addr = sac.address();
-    (addr.clone(), token::StellarAssetClient::new(e, &addr))
-}
-
-fn setup<'a>() -> (
-    Env,
-    Address,
-    Address,
-    Address,
-    i128,
-    EscrowContractClient<'a>,
-) {
+fn setup<'a>() -> (Env, Address, Address, Address, EscrowContractClient<'a>) {
     let env = Env::default();
     env.mock_all_auths();
-
+    let contract_id = env.register(EscrowContract, ());
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(admin);
+    let token = sac.address();
     let sender = Address::generate(&env);
     let receiver = Address::generate(&env);
-    let admin = Address::generate(&env);
-
-    let (token_addr, token_admin) = create_token(&env, &admin);
-    let amount = 500i128;
-    token_admin.mint(&sender, &amount);
-
-    let time_lock = env.ledger().timestamp() + 1000;
-    let contract_id = env.register(
-        EscrowContract,
-        (
-            sender.clone(),
-            receiver.clone(),
-            token_addr.clone(),
-            amount,
-            time_lock,
-        ),
-    );
-    let client = EscrowContractClient::new(&env, &contract_id);
-
-    (env, sender, receiver, token_addr, amount, client)
+    token::StellarAssetClient::new(&env, &token).mint(&sender, &10_000);
+    (env, sender, receiver, token, client)
 }
 
 #[test]
-fn test_escrow_status_enum_and_placeholders() {
-    // Verify the status enum's discriminant ordering is unchanged.
-    assert_eq!(Status::Deposit as u32, 0);
-    assert_eq!(Status::Locked as u32, 1);
-    assert_eq!(Status::Released as u32, 2);
-    assert_eq!(Status::Refunded as u32, 3);
-}
-
-#[test]
-fn deposit_locks_funds() {
-    let (env, sender, _receiver, token_addr, amount, client) = setup();
-    assert_eq!(client.status(), Status::Deposit);
-
-    let status = client.deposit();
-    assert_eq!(status, Status::Locked);
-    assert_eq!(client.status(), Status::Locked);
-
-    let token_client = token::Client::new(&env, &token_addr);
-    assert_eq!(token_client.balance(&sender), 0);
-    assert_eq!(token_client.balance(&client.address), amount);
-}
-
-#[test]
-fn deposit_then_release_by_sender() {
-    let (env, _sender, receiver, token_addr, amount, client) = setup();
-    client.deposit();
-
-    let status = client.release();
-    assert_eq!(status, Status::Released);
-    assert_eq!(client.status(), Status::Released);
-
-    let token_client = token::Client::new(&env, &token_addr);
-    assert_eq!(token_client.balance(&receiver), amount);
-    assert_eq!(token_client.balance(&client.address), 0);
-}
-
-#[test]
-fn release_after_timelock_without_sender_auth() {
-    let (env, _sender, receiver, token_addr, amount, client) = setup();
-    client.deposit();
-
-    // Fast-forward past the time-lock; release should succeed even though
-    // auths are no longer mocked for the sender.
-    let time_lock = client.time_lock();
-    env.ledger().with_mut(|l| l.timestamp = time_lock);
-    env.set_auths(&[]);
-
-    let status = client.release();
-    assert_eq!(status, Status::Released);
-
-    let token_client = token::Client::new(&env, &token_addr);
-    assert_eq!(token_client.balance(&receiver), amount);
+fn create_deposit_release() {
+    let (env, sender, receiver, token, client) = setup();
+    let now = env.ledger().timestamp();
+    let id = client.create_escrow(&sender, &receiver, &token, &1_000, &(now + 100));
+    assert_eq!(id, 0);
+    assert_eq!(client.status(&id), Status::Created);
+    client.deposit(&id);
+    assert_eq!(client.status(&id), Status::Locked);
+    let tc = token::Client::new(&env, &token);
+    assert_eq!(tc.balance(&client.address), 1_000);
+    client.release(&id);
+    assert_eq!(client.status(&id), Status::Released);
+    assert_eq!(tc.balance(&receiver), 1_000);
+    assert_eq!(tc.balance(&client.address), 0);
 }
 
 #[test]
 fn deposit_then_refund() {
-    let (env, sender, _receiver, token_addr, amount, client) = setup();
-    client.deposit();
-
-    let status = client.refund();
-    assert_eq!(status, Status::Refunded);
-    assert_eq!(client.status(), Status::Refunded);
-
-    let token_client = token::Client::new(&env, &token_addr);
-    assert_eq!(token_client.balance(&sender), amount);
-    assert_eq!(token_client.balance(&client.address), 0);
+    let (env, sender, receiver, token, client) = setup();
+    let id = client.create_escrow(
+        &sender,
+        &receiver,
+        &token,
+        &1_000,
+        &(env.ledger().timestamp() + 100),
+    );
+    client.deposit(&id);
+    client.refund(&id);
+    let tc = token::Client::new(&env, &token);
+    assert_eq!(client.status(&id), Status::Refunded);
+    assert_eq!(tc.balance(&sender), 10_000);
+    assert_eq!(tc.balance(&client.address), 0);
 }
 
 #[test]
 fn cannot_deposit_twice() {
-    let (_env, _sender, _receiver, _token, _amount, client) = setup();
-    client.deposit();
-
-    let res = client.try_deposit();
-    assert_eq!(res, Err(Ok(Error::AlreadyDeposited)));
+    let (env, sender, receiver, token, client) = setup();
+    let id = client.create_escrow(
+        &sender,
+        &receiver,
+        &token,
+        &1_000,
+        &(env.ledger().timestamp() + 100),
+    );
+    client.deposit(&id);
+    assert_eq!(client.try_deposit(&id), Err(Ok(Error::AlreadyDeposited)));
 }
 
 #[test]
 fn cannot_release_before_deposit() {
-    let (_env, _sender, _receiver, _token, _amount, client) = setup();
-    let res = client.try_release();
-    assert_eq!(res, Err(Ok(Error::NotLocked)));
+    let (env, sender, receiver, token, client) = setup();
+    let id = client.create_escrow(
+        &sender,
+        &receiver,
+        &token,
+        &1_000,
+        &(env.ledger().timestamp() + 100),
+    );
+    assert_eq!(client.try_release(&id), Err(Ok(Error::NotLocked)));
 }
 
 #[test]
-fn cannot_refund_after_release() {
-    let (_env, _sender, _receiver, _token, _amount, client) = setup();
-    client.deposit();
-    client.release();
+fn rejects_zero_amount_and_self_escrow() {
+    let (env, sender, receiver, token, client) = setup();
+    let deadline = env.ledger().timestamp() + 100;
+    assert_eq!(
+        client.try_create_escrow(&sender, &receiver, &token, &0, &deadline),
+        Err(Ok(Error::ZeroAmount))
+    );
+    assert_eq!(
+        client.try_create_escrow(&sender, &sender, &token, &100, &deadline),
+        Err(Ok(Error::SameParty))
+    );
+}
 
-    let res = client.try_refund();
-    assert_eq!(res, Err(Ok(Error::NotLocked)));
+#[test]
+fn escrows_are_independent() {
+    let (env, sender, receiver, token, client) = setup();
+    let deadline = env.ledger().timestamp() + 100;
+    let a = client.create_escrow(&sender, &receiver, &token, &100, &deadline);
+    let b = client.create_escrow(&sender, &receiver, &token, &200, &deadline);
+    assert_ne!(a, b);
+    client.deposit(&a);
+    assert_eq!(client.status(&a), Status::Locked);
+    assert_eq!(client.status(&b), Status::Created);
+    assert_eq!(client.escrow_count(), 2);
+}
+
+#[test]
+fn atomic_create_and_deposit_returns_actual_id() {
+    let (env, sender, receiver, token, client) = setup();
+    let id = client.create_and_deposit(
+        &sender,
+        &receiver,
+        &token,
+        &500,
+        &(env.ledger().timestamp() + 100),
+    );
+    assert_eq!(client.status(&id), Status::Locked);
+    assert_eq!(
+        token::Client::new(&env, &token).balance(&client.address),
+        500
+    );
 }

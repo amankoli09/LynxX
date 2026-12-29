@@ -16,13 +16,13 @@ function mockFetchError() {
 }
 
 beforeEach(() => {
-  process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://fake.supabase.co';
-  process.env.NEXT_PUBLIC_SUPABASE_KEY = 'fake-key';
+  process.env.SUPABASE_URL = 'https://fake.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'fake-key';
 });
 
 afterEach(() => {
-  delete process.env.NEXT_PUBLIC_SUPABASE_URL;
-  delete process.env.NEXT_PUBLIC_SUPABASE_KEY;
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
   vi.restoreAllMocks();
 });
 
@@ -38,7 +38,7 @@ describe('getCashtagAddress', () => {
   });
 
   test('returns null when Supabase is not configured', async () => {
-    delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    delete process.env.SUPABASE_URL;
     expect(await getCashtagAddress('alice')).toBeNull();
   });
 
@@ -66,7 +66,7 @@ describe('getCashtagByAddress', () => {
   });
 
   test('returns null when Supabase is not configured', async () => {
-    delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    delete process.env.SUPABASE_URL;
     expect(await getCashtagByAddress(ALICE)).toBeNull();
   });
 });

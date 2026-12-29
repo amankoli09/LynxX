@@ -12,11 +12,13 @@ import {
   validateRelayTransaction,
 } from './relayPolicy';
 
+class BodyTooLargeError extends Error {}
+
 // Limit the entire request as well as the decoded envelope.
 async function readRelayBody(request: Request): Promise<unknown> {
   const limit = MAX_RELAY_XDR_LENGTH + 1024;
   const declared = request.headers.get('content-length');
-  if (declared && Number(declared) > limit) throw new Error('Body too large');
+  if (declared && Number(declared) > limit) throw new BodyTooLargeError('Body too large');
   if (!request.body) throw new Error('Missing body');
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -28,7 +30,7 @@ async function readRelayBody(request: Request): Promise<unknown> {
       size += value.byteLength;
       if (size > limit) {
         await reader.cancel();
-        throw new Error('Body too large');
+        throw new BodyTooLargeError('Body too large');
       }
       chunks.push(value);
     }
@@ -88,7 +90,10 @@ export async function handleRelay(request: Request, field: 'xdr' | 'innerTxXdr')
   let body: unknown;
   try {
     body = await readRelayBody(request);
-  } catch {
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) {
+      return json({ error: 'Request body too large' }, 413);
+    }
     return json({ error: 'Request body must be JSON' }, 400);
   }
   const xdr = body && typeof body === 'object' ? (body as Record<string, unknown>)[field] : null;
@@ -121,6 +126,7 @@ export async function handleRelay(request: Request, field: 'xdr' | 'innerTxXdr')
     }
     const feePerOperation = Math.max(baseFee, Number(transaction.fee));
     // A fee bump charges for the inner operations plus the fee-bump operation.
+    // The SDK accepts a per-operation rate and computes the total itself.
     const maximumFee = BigInt(feePerOperation) * BigInt(transaction.operations.length + 1);
     if (!sponsorshipBudget.reserve(maximumFee, budgetLimit)) {
       return json({ error: 'Sponsorship budget exhausted' }, 429);

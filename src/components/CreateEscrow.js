@@ -16,10 +16,11 @@ import {
   RefreshCw 
 } from "lucide-react";
 
+import { isValidStellarAddress } from "../lib/stellar";
 import { submitEscrowDeposit, DEFAULT_ESCROW_CONTRACT_ID } from "../lib/escrowContract";
 
 export default function CreateEscrow({ address }) {
-  const [token, setToken] = useState("USDC");
+  const [token, setToken] = useState("XLM");
   const [amount, setAmount] = useState("");
   const [recipient, setRecipient] = useState("");
   const [title, setTitle] = useState("");
@@ -48,6 +49,11 @@ export default function CreateEscrow({ address }) {
       return;
     }
 
+    if (!isValidStellarAddress(recipient.trim())) {
+      sonnerToast.error("Enter a valid recipient Stellar address.");
+      return;
+    }
+
     setIsGenerating(true);
     setTxStatusMsg("Preparing Soroban deposit...");
 
@@ -57,7 +63,7 @@ export default function CreateEscrow({ address }) {
         contractId: DEFAULT_ESCROW_CONTRACT_ID,
         token,
         amount: parseFloat(amount),
-        recipient: recipient.trim() || "Anyone with link",
+        recipient: recipient.trim(),
         title: title.trim() || "Escrow Agreement",
         releaseCondition,
         timelockDays: releaseCondition === "timelock" ? parseInt(timelockDuration, 10) : null,
@@ -76,7 +82,7 @@ export default function CreateEscrow({ address }) {
 
       const origin = typeof window !== "undefined" ? window.location.origin : "https://lynxx.app";
       const escContractId = depositResult.contractId || DEFAULT_ESCROW_CONTRACT_ID;
-      const claimUrl = `${origin}/claim?c=${escContractId}&amt=${amount}&token=${token}${depositResult.senderAddress ? `&from=${depositResult.senderAddress}` : ""}`;
+      const claimUrl = `${origin}/claim?c=${escContractId}&id=${depositResult.escrowId}&amt=${amount}&token=${token}`;
 
       setGeneratedLink({
         url: claimUrl,
@@ -87,7 +93,7 @@ export default function CreateEscrow({ address }) {
           token,
           amount: parseFloat(amount),
           usdEquivalent: parseFloat(usdValue),
-          recipient: recipient.trim() || "Anyone with link",
+          recipient: recipient.trim(),
           title: title.trim() || "Escrow Agreement",
           releaseCondition,
           timelockDays: releaseCondition === "timelock" ? parseInt(timelockDuration, 10) : null,
@@ -186,7 +192,7 @@ export default function CreateEscrow({ address }) {
                 </div>
 
                 <div className="escrow-token-selector">
-                  {["USDC", "XLM", "EURC"].map((t) => (
+                  {["XLM", ...(process.env.NEXT_PUBLIC_USDC_SAC_ID ? ["USDC"] : []), ...(process.env.NEXT_PUBLIC_EURC_SAC_ID ? ["EURC"] : [])].map((t) => (
                     <button
                       key={t}
                       type="button"
