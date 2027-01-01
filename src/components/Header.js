@@ -868,52 +868,36 @@ function Header() {
                             style={{ position: 'absolute', right: '-25%', top: '50%', transform: 'translateY(-50%)', height: '110%', width: 'auto', opacity: 0.5, pointerEvents: 'none', zIndex: 0 }} 
                         />
                         <div className="bento-card bento-send-card" style={{ maxWidth: '600px', width: '100%', position: 'relative', zIndex: 1, background: 'rgba(255, 255, 255, 0.05)', backdropFilter: 'blur(24px)', border: '1px solid rgba(255, 255, 255, 0.1)', boxShadow: '0 20px 40px rgba(0, 0, 0, 0.3)' }}>
-                            <div className="bento-card-header">
-                                <span className="bento-card-title">Send XLM</span>
-                                <span className="bento-card-sub text-muted">Recent <ChevronDown size={14} /></span>
+                            <div className="send-heading">
+                                <span className="send-heading-icon"><SendIconLucide size={21} /></span>
+                                <div><h2>Send XLM</h2><p>Transfer to a Stellar wallet on Testnet</p></div>
                             </div>
-                            <div className="bento-card-desc mb-16 text-muted" style={{fontSize: '0.85rem'}}>Send to any Stellar address on the Testnet</div>
-                            
-                            <div className="bento-recent-contact mb-20">
-                                <img src="https://api.dicebear.com/7.x/pixel-art/svg?seed=GDZ5" alt="avatar" className="bento-contact-avatar" />
-                                <div className="bento-contact-info">
-                                    <div className="bento-contact-name">GDZ5...F3T2 <span className="badge">Friend</span></div>
-                                    <div className="bento-contact-sub">GDonald | @gdwx.test</div>
+                            <div className="send-balance">
+                                <span>Available balance</span>
+                                <strong>{isLoadingBalance ? "Loading…" : balance || "—"} <small>XLM</small></strong>
+                            </div>
+                            <form onSubmit={e => { e.preventDefault(); handleSend(); }}>
+                                <div className="send-field mb-16">
+                                    <label htmlFor="input-recipient">Recipient address</label>
+                                    <div className="send-input-wrap">
+                                        <input id="input-recipient" type="text" placeholder="G... full Stellar address"
+                                            autoComplete="off" spellCheck={false} required
+                                            value={recipient} onChange={e => setRecipient(e.target.value.trim())} />
+                                    </div>
                                 </div>
-                                <ChevronRight size={16} className="text-muted" />
-                            </div>
-
-                            <div className="send-field mb-16">
-                                <label>Recipient Address</label>
-                                <div className="send-input-wrap">
-                                    <input id="input-recipient" type="text" placeholder="G... full Stellar address"
-                                        value={recipient}
-                                        onChange={e => setRecipient(e.target.value.trim())}
-                                    />
+                                <div className="send-field mb-20">
+                                    <label htmlFor="input-amount">Amount</label>
+                                    <div className="send-input-wrap amount-wrap">
+                                        <span className="bento-pill-prefix">XLM</span>
+                                        <input id="input-amount" type="number" placeholder="0.00" min="0.0000001" step="0.0000001" required
+                                            value={amount} onChange={e => setAmount(e.target.value)} />
+                                    </div>
                                 </div>
-                            </div>
-
-                            <div className="send-field mb-16">
-                                <label>Amount</label>
-                                <div className="send-input-wrap amount-wrap">
-                                    <span className="bento-pill-prefix">XLM</span>
-                                    <input id="input-amount" type="number" placeholder="0.00"
-                                        value={amount} onChange={e => setAmount(e.target.value)}
-                                    />
-                                    <span className="bento-usd-suffix">≈ ${(amount * 0.328).toFixed(2)} USD</span>
-                                </div>
-                            </div>
-
-                            <div className="send-field mb-20">
-                                <label>Memo (optional)</label>
-                                <div className="send-input-wrap">
-                                    <input type="text" placeholder="What's this for?" />
-                                </div>
-                            </div>
-
-                            <button id="btn-send" className="btn btn-primary bento-submit-btn" onClick={handleSend} disabled={isSending}>
-                                {isSending ? <><span className="spinner"></span> Sending...</> : <>Review Transfer <ArrowRight size={16} /></>}
-                            </button>
+                                <p className="send-hint">Your wallet will ask you to approve the transaction.</p>
+                                <button id="btn-send" type="submit" className="btn btn-primary bento-submit-btn" disabled={isSending}>
+                                    {isSending ? <><span className="spinner"></span> Sending...</> : <>Send XLM <ArrowRight size={16} /></>}
+                                </button>
+                            </form>
 
                             {status && (
                                 <div className="status-panel mt-16">

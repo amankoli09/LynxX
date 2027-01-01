@@ -3132,3 +3132,16 @@ body {
 
 
 
+
+/* Send view */
+.bento-send-card { padding: clamp(20px, 3vw, 32px); }
+.send-heading { display: flex; align-items: center; gap: 14px; margin-bottom: 24px; }
+.send-heading-icon { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 14px; background: rgba(255,255,255,.1); color: #fff; }
+.send-heading h2 { font-size: 1.35rem; font-weight: 650; color: #fff; line-height: 1.3; }
+.send-heading p, .send-hint { color: rgba(255,255,255,.62); font-size: .85rem; }
+.send-balance { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 14px 16px; border: 1px solid rgba(255,255,255,.09); border-radius: 12px; background: rgba(255,255,255,.035); margin-bottom: 24px; }
+.send-balance span, .send-balance small { color: rgba(255,255,255,.6); font-size: .8rem; }
+.send-balance strong { color: #fff; font-variant-numeric: tabular-nums; }
+.bento-send-card .send-hint { margin: 0 0 12px; }
+.bento-send-card .send-input-wrap:focus-within { border-color: #8394ff; box-shadow: 0 0 0 3px rgba(100,120,255,.15); }
+.bento-send-card .bento-submit-btn:disabled { opacity: .65; cursor: wait; }
